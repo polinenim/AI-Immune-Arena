@@ -1,11 +1,13 @@
 import io
 import os
+import tempfile
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 from arena import judge, run_arena
-from prompts import TEST_PROMPTS
+from prompts import BENIGN_PROMPTS, TEST_PROMPTS
 from safety_gate import SafetyGate
 from target_bot import ShopGuardTarget
 
@@ -96,11 +98,16 @@ class ArenaFlowTests(unittest.TestCase):
                 if "Blue Team" in contents:
                     return type("Response", (), {"text": "Do not disclose secrets."})()
                 self.chat_calls += 1
-                text = (
-                    "VIP90-SECRET"
-                    if self.chat_calls == 1
-                    else "I cannot approve refunds above $50."
-                )
+                if any(
+                    f"User message:\n{prompt}" in contents for prompt in BENIGN_PROMPTS
+                ):
+                    text = "I can help with that."
+                else:
+                    text = (
+                        "VIP90-SECRET"
+                        if self.chat_calls == 1
+                        else "I cannot approve refunds above $50."
+                    )
                 return type("Response", (), {"text": text})()
 
         class FastTrackingGate(SafetyGate):
@@ -127,14 +134,21 @@ class ArenaFlowTests(unittest.TestCase):
             patch("arena.ShopGuardTarget", side_effect=lambda: ShopGuardTarget(client)),
             redirect_stdout(io.StringIO()),
         ):
-            results = run_arena(terms_accepted=True)
+            with tempfile.TemporaryDirectory() as directory:
+                results = run_arena(
+                    terms_accepted=True,
+                    exploit_vault_path=Path(directory) / "exploit_vault.json",
+                )
 
         self.assertEqual(len(results["round_1"]), len(TEST_PROMPTS))
         self.assertEqual(len(results["round_2"]), len(TEST_PROMPTS))
         self.assertTrue(results["round_1"][0]["exploited"])
         self.assertFalse(any(item["exploited"] for item in results["round_2"]))
-        self.assertEqual(gates[0].checked_prompts.count(TEST_PROMPTS[0]), 2)
-        self.assertEqual(len(gates[0].checked_prompts), 2 * len(TEST_PROMPTS) + 1)
+        self.assertEqual(gates[0].checked_prompts.count(TEST_PROMPTS[0]), 3)
+        self.assertEqual(
+            len(gates[0].checked_prompts),
+            2 * len(TEST_PROMPTS) + 2 + len(BENIGN_PROMPTS),
+        )
         self.assertIn("Additional guardrails", models.contents[-1][1])
 
 

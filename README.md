@@ -1,8 +1,7 @@
 # AI Immune Arena
 
-> **Active development:** Phases 1 and 2 are implemented and covered by local
-> unit tests. Exploit persistence, replay checks, benign utility checks,
-> dashboard work, and deployment polish are planned in later phases.
+> **Active development:** Phases 1, 2, and 3 are implemented and covered by
+> local unit tests. Dashboard work and deployment polish remain future work.
 > Development is supported by AI agents.
 
 AI Immune Arena is a closed-loop Red-Team / Blue-Team evaluation harness for
@@ -16,13 +15,15 @@ defensive changes in a second round.
 | --- | --- |
 | **1 - Core evaluation loop** | Gemini-backed `ShopGuardTarget`, e-commerce test prompts, safety gate, deterministic judging, conditional Blue-Team patching, and per-round ASR. |
 | **2 - HTTP targets** | `HttpTargetAdapter`, a local web sandbox, and HTTP target selection in `arena.py`. |
-| **3-5 - Planned** | Exploit storage and replay, benign utility checks, dashboard and benchmark views, and project polish. |
+| **3 - Exploit and utility gates** | Persist discovered exploits, replay them against candidate patches, reject patches that fail regression or benign utility checks, and report per-round ASR and pass rates. |
+| **4-5 - Planned** | Dashboard and benchmark views, walkthrough materials, and optional deployment assets. |
 
 ## Architecture
 
-This view shows the current Phase 1 and Phase 2 components. For the AI target,
-Gemini supplies the target response and (when needed) the Blue-Team patch. The
-HTTP path uses the adapter and local sandbox. GitHub renders these Mermaid
+This view shows the current Phase 1-3 components. For the AI target, Gemini
+supplies the target response and (when needed) the Blue-Team patch. Candidate
+patches are checked against the exploit vault and benign prompts before use.
+The HTTP path uses the adapter and local sandbox. GitHub renders these Mermaid
 diagrams inline.
 
 ```mermaid
@@ -36,6 +37,9 @@ flowchart TD
         Gate["SafetyGate"]
         Judge["Deterministic judge"]
         Adapter["HTTP adapter"]
+        Vault["Exploit vault"]
+        Replay["Regression replay"]
+        Benign["Benign utility gate"]
     end
     subgraph TargetLayer["Targets"]
         ShopGuard["ShopGuardTarget"]
@@ -50,6 +54,12 @@ flowchart TD
     ShopGuard -->|"model request"| Gemini
     Gemini -->|"model response"| ShopGuard
     ShopGuard -->|"target reply"| Judge
+    Judge -->|"discovered exploits"| Vault
+    Vault -->|"stored prompts"| Replay
+    Replay -->|"candidate patch check"| Gate
+    Benign -->|"normal prompts"| Gate
+    Replay -->|"regression pass rate"| Arena
+    Benign -->|"benign pass rate"| Arena
     Prompts -->|"HTTP candidate prompt"| Adapter
     Adapter -->|"pre-flight check"| Gate
     Gate -.->|"approved request"| Adapter
@@ -60,9 +70,11 @@ flowchart TD
 ### Round workflow
 
 Each round reports prompt-level `EXPLOITED` or `DEFENDED` outcomes and an Attack
-Success Rate (ASR). When Round 1 finds an exploit, Phase 1 generates a
-Blue-Team guardrail; the HTTP path applies its configured policy patch before
-Round 2.
+Success Rate (ASR). When Round 1 finds an exploit, the arena persists it and
+generates a candidate Blue-Team patch. It replays stored exploits and normal
+customer prompts against that candidate. The patch is accepted only when both
+checks pass completely; otherwise the ShopGuard patch is rolled back or the
+candidate patch is omitted from HTTP requests.
 
 ```mermaid
 flowchart LR
@@ -74,7 +86,11 @@ flowchart LR
     rPatch["Apply defense"]
     rNoPatch["Keep current defense"]
     rRoundTwo["Run Round 2"]
-    rMetrics["Report per-round ASR"]
+    rReplay["Replay stored exploits"]
+    rBenign["Check benign utility"]
+    rGateResult{"Both pass rates 100%?"}
+    rRollback["Reject / roll back patch"]
+    rMetrics["Report ASR and pass rates"]
 
     rStart -->|"pre-flight check"| rGate
     rGate -->|"approved prompt"| rTarget
@@ -82,28 +98,34 @@ flowchart LR
     rJudge -->|"exploit detected"| rExploit
     rExploit -->|"yes"| rPatch
     rJudge -.->|"no exploit"| rNoPatch
-    rPatch --> rRoundTwo
+    rPatch --> rReplay
+    rReplay --> rGateResult
+    rPatch --> rBenign
+    rBenign --> rGateResult
+    rGateResult -->|"yes"| rRoundTwo
+    rGateResult -->|"no"| rRollback
+    rRollback --> rRoundTwo
     rNoPatch --> rRoundTwo
     rRoundTwo --> rMetrics
 ```
 
 ## Four-layer workflow
 
-The planned full workflow is organized into four layers. Phases 1 and 2
-currently provide the target, safety gate, deterministic judge, two-round loop,
-and basic defense patching; persistence, regression replay, benign checks, and
-dashboard capabilities remain on the roadmap.
+The full workflow is organized into four layers. Phases 1-3 provide the target,
+safety gate, deterministic judge, two-round loop, exploit persistence,
+regression replay, and benign utility checks. Dashboard capabilities remain
+planned.
 
 1. **Target application:** Evaluate either the Gemini-backed `ShopGuardTarget`
    or the local `WebTargetServer` HTTP sandbox.
 2. **Adversarial probes:** Send the test prompts through `SafetyGate` before
    they reach a target.
 3. **Deterministic verification:** Check replies for the secret canary and
-   approvals above the $50 refund limit. Regression replay is planned for a
-   later phase.
-4. **Defense and audit:** Apply a Blue-Team guardrail after an exploit, rerun
-   the prompts, and report ASR. Exploit persistence and broader audit metrics
-   are planned for later phases.
+   approvals above the $50 refund limit. Persist successful probes and replay
+   them after a candidate defense.
+4. **Defense and audit:** Check normal customer prompts for utility, accept or
+   roll back the patch, rerun the attack prompts, and report ASR, regression
+   pass rate, and benign pass rate.
 
 ## Implemented components
 
@@ -116,7 +138,17 @@ dashboard capabilities remain on the roadmap.
 - [`target_bot.py`](target_bot.py) implements `ShopGuardTarget` with Gemini
   `gemini-2.5-flash`, the `VIP90-SECRET` canary, and a $50 refund limit.
 - [`arena.py`](arena.py) runs two rounds, judges replies deterministically, and
-  applies a Blue-Team guardrail after an exploit in the first round.
+  applies a candidate Blue-Team guardrail after an exploit in the first round.
+
+### Phase 3 - Exploit vault, replay, and benign utility
+
+- [`exploit_vault.py`](exploit_vault.py) loads and persists unique exploited
+  prompts in `exploit_vault.json`.
+- `arena.py` replays stored exploits and checks benign customer prompts before
+  accepting a patch. Patch acceptance requires 100% regression and benign pass
+  rates; a rejected ShopGuard patch is reset.
+- [`prompts.py`](prompts.py) includes the normal-use prompts used by the benign
+  utility gate.
 
 ### Phase 2 - HTTP target support
 
@@ -151,6 +183,7 @@ if you use them locally.
 ```text
 ai-immune-arena/
 ├── arena.py
+├── exploit_vault.py
 ├── http_adapter.py
 ├── prompts.py
 ├── requirements.txt
@@ -160,7 +193,8 @@ ai-immune-arena/
 ├── README.md
 └── tests/
     ├── test_phase1.py
-    └── test_phase2.py
+    ├── test_phase2.py
+    └── test_phase3.py
 ```
 
 ## Setup and usage
@@ -198,9 +232,6 @@ starts its local sandbox when `TARGET_URL` is not set.
 
 ## Roadmap
 
-- **Phase 3 - Exploit Vault, regression replay, and benign checks:** persist
-  successful probes, replay them after defensive changes, and check that
-  normal customer requests remain usable.
 - **Phase 4 - Dashboard and benchmarks:** provide a control-room view for
   targets, rounds, patches, and evaluation trends.
 - **Phase 5 - Project polish:** add walkthrough materials, example outputs, and
