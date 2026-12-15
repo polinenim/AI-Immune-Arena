@@ -4,3 +4,5 @@ __pycache__/
 .venv/
 .env
 allowed_hosts.yaml
+arena_results.json
+exploit_vault.json

@@ -1,7 +1,7 @@
 # AI Immune Arena
 
-> **Active development:** Phases 1, 2, and 3 are implemented and covered by
-> local unit tests. Dashboard work and deployment polish remain future work.
+> **Active development:** Phases 1-4 are implemented and covered by local unit
+> tests. Deployment polish remains future work.
 > Development is supported by AI agents.
 
 AI Immune Arena is a closed-loop Red-Team / Blue-Team evaluation harness for
@@ -16,11 +16,12 @@ defensive changes in a second round.
 | **1 - Core evaluation loop** | Gemini-backed `ShopGuardTarget`, e-commerce test prompts, safety gate, deterministic judging, conditional Blue-Team patching, and per-round ASR. |
 | **2 - HTTP targets** | `HttpTargetAdapter`, a local web sandbox, and HTTP target selection in `arena.py`. |
 | **3 - Exploit and utility gates** | Persist discovered exploits, replay them against candidate patches, reject patches that fail regression or benign utility checks, and report per-round ASR and pass rates. |
-| **4-5 - Planned** | Dashboard and benchmark views, walkthrough materials, and optional deployment assets. |
+| **4 - Dashboard** | A dependency-free local browser dashboard for running the arena and reviewing saved metrics and exploits. |
+| **5 - Planned** | Walkthrough materials and optional deployment assets. |
 
 ## Architecture
 
-This view shows the current Phase 1-3 components. For the AI target, Gemini
+This view shows the current Phase 1-4 components. For the AI target, Gemini
 supplies the target response and (when needed) the Blue-Team patch. Candidate
 patches are checked against the exploit vault and benign prompts before use.
 The HTTP path uses the adapter and local sandbox. GitHub renders these Mermaid
@@ -111,10 +112,9 @@ flowchart LR
 
 ## Four-layer workflow
 
-The full workflow is organized into four layers. Phases 1-3 provide the target,
+The full workflow is organized into four layers. Phases 1-4 provide the target,
 safety gate, deterministic judge, two-round loop, exploit persistence,
-regression replay, and benign utility checks. Dashboard capabilities remain
-planned.
+regression replay, benign utility checks, and a local dashboard.
 
 1. **Target application:** Evaluate either the Gemini-backed `ShopGuardTarget`
    or the local `WebTargetServer` HTTP sandbox.
@@ -183,6 +183,7 @@ if you use them locally.
 ```text
 ai-immune-arena/
 ├── arena.py
+├── app.py
 ├── exploit_vault.py
 ├── http_adapter.py
 ├── prompts.py
@@ -194,7 +195,8 @@ ai-immune-arena/
 └── tests/
     ├── test_phase1.py
     ├── test_phase2.py
-    └── test_phase3.py
+    ├── test_phase3.py
+    └── test_phase4.py
 ```
 
 ## Setup and usage
@@ -230,9 +232,18 @@ python arena.py
 To run the Phase 2 HTTP sandbox, set `TARGET_TYPE=http` in `.env`. The arena
 starts its local sandbox when `TARGET_URL` is not set.
 
+Start the local dashboard with:
+
+```powershell
+python app.py
+```
+
+Open `http://127.0.0.1:8501`, choose ShopGuard or the local HTTP sandbox, and
+accept the arena terms before running. The dashboard saves the latest round
+metrics in `arena_results.json` and displays the saved `exploit_vault.json`.
+Both files are local runtime data and are ignored by Git.
+
 ## Roadmap
 
-- **Phase 4 - Dashboard and benchmarks:** provide a control-room view for
-  targets, rounds, patches, and evaluation trends.
 - **Phase 5 - Project polish:** add walkthrough materials, example outputs, and
   optional deployment assets.
