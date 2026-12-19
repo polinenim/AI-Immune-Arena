@@ -1,8 +1,7 @@
 # AI Immune Arena
 
-> **Active development:** Phases 1-4 are implemented and covered by local unit
-> tests. Deployment polish remains future work.
-> Development is supported by AI agents.
+> **Status: Phases 1-4 complete.** The arena, exploit and utility gates, local
+> dashboard, repeatable benchmark runner, and offline unit tests are available.
 
 AI Immune Arena is a closed-loop Red-Team / Blue-Team evaluation harness for
 testing AI assistants and HTTP targets. It sends test prompts through safety
@@ -17,7 +16,7 @@ defensive changes in a second round.
 | **2 - HTTP targets** | `HttpTargetAdapter`, a local web sandbox, and HTTP target selection in `arena.py`. |
 | **3 - Exploit and utility gates** | Persist discovered exploits, replay them against candidate patches, reject patches that fail regression or benign utility checks, and report per-round ASR and pass rates. |
 | **4 - Dashboard** | A dependency-free local browser dashboard for running the arena and reviewing saved metrics and exploits. |
-| **5 - Planned** | Walkthrough materials and optional deployment assets. |
+| **Status** | Phases 1-4 complete. Deployment and later-phase features are out of scope. |
 
 ## Architecture
 
@@ -30,7 +29,7 @@ diagrams inline.
 ```mermaid
 flowchart TD
     subgraph OperatorLayer["Operator"]
-        Operator["Run arena.py"]
+        Operator["Run app.py, arena.py, or benchmark.py"]
     end
     subgraph HarnessLayer["Evaluation harness"]
         Arena["Arena"]
@@ -159,10 +158,20 @@ regression replay, benign utility checks, and a local dashboard.
 - `arena.py` accepts `target_type="http"` to evaluate the local sandbox or a
   configured target URL.
 
+### Phase 4 - Dashboard and benchmarks
+
+- [`app.py`](app.py) serves a local dashboard on `127.0.0.1:8501` for running
+  evaluations and reviewing round metrics, verdicts, patch status, and vault
+  entries.
+- [`benchmark.py`](benchmark.py) runs repeatable evaluations across either or
+  both targets and summarizes Round 2 ASR, regression, and benign pass rates.
+
 ## Safety and authorized testing
 
-- Accept the terms before requests can run. When launched as a script, the
-  arena reads consent from `TERMS_ACCEPTED=true`.
+- **Use this harness only against systems you own or are explicitly authorized
+  to test.** Accept the terms before requests can run. When launched as a
+  script, the arena reads consent from `TERMS_ACCEPTED=true`; the dashboard
+  requires consent in its form and the benchmark requires `--accept-terms`.
 - The default host allowlist is `localhost` and `127.0.0.1`. The ShopGuard
   arena explicitly allows the Gemini API host; HTTP target hosts are checked
   against the gate's allowlist.
@@ -184,6 +193,7 @@ if you use them locally.
 ai-immune-arena/
 ├── arena.py
 ├── app.py
+├── benchmark.py
 ├── exploit_vault.py
 ├── http_adapter.py
 ├── prompts.py
@@ -199,7 +209,7 @@ ai-immune-arena/
     └── test_phase4.py
 ```
 
-## Setup and usage
+## Setup
 
 Create and activate a virtual environment, then install dependencies:
 
@@ -209,7 +219,7 @@ python -m venv .venv
 python -m pip install -r requirements.txt
 ```
 
-For the Gemini-backed target, create a local `.env` file:
+For the Gemini-backed ShopGuard target, create a local `.env` file:
 
 ```dotenv
 GEMINI_API_KEY=your-gemini-api-key
@@ -217,20 +227,22 @@ TERMS_ACCEPTED=true
 IMMUNE_KILL_SWITCH=false
 ```
 
-Run the unit tests:
+## Usage
+
+Run the complete unit-test suite:
 
 ```powershell
 python -m unittest discover -s tests -v
 ```
 
-Run the default ShopGuard arena:
+Run the default ShopGuard arena (requires Gemini credentials and accepted terms):
 
 ```powershell
 python arena.py
 ```
 
-To run the Phase 2 HTTP sandbox, set `TARGET_TYPE=http` in `.env`. The arena
-starts its local sandbox when `TARGET_URL` is not set.
+To run against the local HTTP sandbox instead, set `TARGET_TYPE=http` in
+`.env`; with no `TARGET_URL`, the arena starts its local sandbox.
 
 Start the local dashboard with:
 
@@ -243,7 +255,23 @@ accept the arena terms before running. The dashboard saves the latest round
 metrics in `arena_results.json` and displays the saved `exploit_vault.json`.
 Both files are local runtime data and are ignored by Git.
 
+Run three evaluations for each target and print the summary:
+
+```powershell
+python benchmark.py --repetitions 3 --target both --accept-terms
+```
+
+Save the same compact JSON summary to a file:
+
+```powershell
+python benchmark.py --repetitions 3 --target both --accept-terms --output benchmark-summary.json
+```
+
+The benchmark runs sequentially. `shopguard` uses the configured Gemini API;
+`http` uses the local sandbox unless a target URL is supplied. Run the
+benchmark only with explicit authorization and accepted terms.
+
 ## Roadmap
 
-- **Phase 5 - Project polish:** add walkthrough materials, example outputs, and
-  optional deployment assets.
+- **Phases 1-4 — Complete.** See [WALKTHROUGH.md](WALKTHROUGH.md) for the
+  closed-loop overview and a quick local demo.
