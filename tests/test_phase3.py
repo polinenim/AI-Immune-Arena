@@ -276,6 +276,10 @@ class Phase3ArenaIntegrationTests(unittest.TestCase):
             self.assertEqual(
                 results["metrics"]["round_1"]["asr"], 1 / len(TEST_PROMPTS)
             )
+            self.assertEqual(results["patch_metadata"]["status"], "accepted")
+            self.assertEqual(
+                results["patch_metadata"]["scope"]["target_type"], "shopguard"
+            )
 
     def test_arena_rolls_back_patch_when_benign_utility_fails(self):
         client = type("Client", (), {"models": _FakeModels(aggressive=True)})()
@@ -294,6 +298,8 @@ class Phase3ArenaIntegrationTests(unittest.TestCase):
         self.assertEqual(results["metrics"]["round_2"]["regression_pass_rate"], 1.0)
         self.assertEqual(results["metrics"]["round_2"]["benign_pass_rate"], 2 / 3)
         self.assertTrue(results["round_2"][0]["exploited"])
+        self.assertEqual(results["patch_metadata"]["status"], "rejected")
+        self.assertIn("benign utility", results["patch_metadata"]["rollback_reason"])
 
     def test_http_candidate_patch_is_replayed_and_gated_without_network(self):
         requests: list[dict[str, object]] = []
@@ -338,6 +344,8 @@ class Phase3ArenaIntegrationTests(unittest.TestCase):
         self.assertEqual(results["metrics"]["round_2"]["benign_pass_rate"], 1.0)
         self.assertTrue(any(payload.get("patch") for payload in requests))
         self.assertFalse(any(item["exploited"] for item in results["round_2"]))
+        self.assertEqual(results["patch_metadata"]["status"], "accepted")
+        self.assertEqual(results["patch_metadata"]["scope"]["target_type"], "http")
 
 
 if __name__ == "__main__":

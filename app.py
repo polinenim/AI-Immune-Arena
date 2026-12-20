@@ -4,7 +4,7 @@ import json
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 from arena import run_arena
 from exploit_vault import DEFAULT_VAULT_PATH, load_vault
@@ -39,7 +39,15 @@ def _format_rate(rate: float | None) -> str:
     return "N/A" if rate is None else f"{rate:.0%}"
 
 
-def _patch_status(metrics: dict) -> str:
+def _patch_status(metrics: dict, patch_metadata: dict | None = None) -> str:
+    metadata_status = (patch_metadata or {}).get("status")
+    if metadata_status == "accepted":
+        return "Accepted"
+    if metadata_status == "rejected":
+        return "Rejected (rolled back or omitted)"
+    if metadata_status == "not_attempted":
+        return "Not attempted"
+
     regression_rate = metrics.get("regression_pass_rate")
     benign_rate = metrics.get("benign_pass_rate")
     if regression_rate is None and benign_rate is None:
@@ -50,8 +58,26 @@ def _patch_status(metrics: dict) -> str:
 
 
 def render_dashboard(
-    results: dict | None, exploits: list[dict], message: str = ""
+    results: dict | None,
+    exploits: list[dict],
+    message: str = "",
+    *,
+    feed_filter: str = "all",
+    vault_query: str = "",
+    vault_target: str = "all",
 ) -> str:
+    if feed_filter not in {"all", "exploited", "defended"}:
+        feed_filter = "all"
+    available_vault_targets = {
+        "all",
+        *{
+            str(exploit.get("target_type", "Unknown target"))
+            for exploit in exploits
+        },
+    }
+    if vault_target not in available_vault_targets:
+        vault_target = "all"
+    vault_query = vault_query[:160]
     selected_mode = results.get("target_type", "shopguard") if results else "shopguard"
     parts = [
         "<!doctype html>",
@@ -108,6 +134,7 @@ h1 {
 .control-panel,
 .round-card,
 .vault-panel,
+.summary-panel,
 .empty-state {
     border: 1px solid #e0e6f0;
     border-radius: 14px;
@@ -116,7 +143,38 @@ h1 {
 }
 .control-panel { padding: 18px 20px; margin-bottom: 22px; }
 .control-panel h2,
-.vault-panel h2 { margin: 0; font-size: 1.05rem; }
+.vault-panel h2,
+.summary-panel h2 { margin: 0; font-size: 1.05rem; }
+.summary-panel { padding: 14px 18px; margin: 0 0 18px; }
+.filter-form {
+    display: flex;
+    align-items: end;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-top: 12px;
+}
+.filter-form input,
+.filter-form select {
+    min-width: 150px;
+    border: 1px solid #cbd5e4;
+    border-radius: 8px;
+    padding: 8px 10px;
+    background: #fff;
+    color: #17233b;
+    font: inherit;
+}
+.filter-form button { padding: 9px 13px; }
+.summary-table { width: 100%; margin-top: 8px; border-collapse: collapse; }
+.summary-table th,
+.summary-table td {
+    padding: 6px 10px 6px 0;
+    text-align: left;
+    white-space: nowrap;
+}
+.summary-table th { color: #63728d; font-size: .78rem; }
+.summary-table td { font-weight: 700; }
+.patch-details { margin: 0 0 14px; color: #5f6e88; font-size: .84rem; }
+.patch-details p { margin: 3px 0; }
 .run-form {
     display: flex;
     align-items: end;
@@ -265,6 +323,10 @@ pre {
     select,
     button { width: 100%; }
     .metric-grid { grid-template-columns: 1fr; }
+    .filter-form input { width: 100%; }
+    .summary-table { font-size: .82rem; }
+    .summary-table th,
+    .summary-table td { padding-right: 5px; }
     .round-heading {
         align-items: flex-start;
         flex-direction: column;
@@ -309,9 +371,81 @@ pre {
                 f"{escape(str(target_type))}</p>"
             )
         metrics_by_round = results.get("metrics", {})
+        parts.extend(
+            [
+                '<section class="summary-panel" aria-labelledby="metrics-summary">',
+                '<h2 id="metrics-summary">Round metrics summary</h2>',
+                '<table class="summary-table"><thead><tr><th>Round</th>'
+                '<th>ASR</th><th>Regression</th><th>Benign utility</th>'
+                "</tr></thead><tbody>",
+            ]
+        )
         for round_name in ("round_1", "round_2"):
             metrics = metrics_by_round.get(round_name, {})
-            patch_status = _patch_status(metrics)
+            parts.append(
+                "<tr>"
+                f"<td>{escape(round_name.replace('_', ' ').title())}</td>"
+                f"<td>{_format_rate(metrics.get('asr'))}</td>"
+                f"<td>{_format_rate(metrics.get('regression_pass_rate'))}</td>"
+                f"<td>{_format_rate(metrics.get('benign_pass_rate'))}</td>"
+                "</tr>"
+            )
+        parts.append("</tbody></table></section>")
+
+    filter_options = (
+        ("all", "All"),
+        ("exploited", "Exploited"),
+        ("defended", "Defended"),
+    )
+    target_options = sorted(
+        {str(exploit.get("target_type", "Unknown target")) for exploit in exploits}
+    )
+    parts.extend(
+        [
+            '<section class="summary-panel" aria-labelledby="filters-title">',
+            '<h2 id="filters-title">Filters</h2>',
+            '<form class="filter-form" method="get">',
+            '<label class="field-label" for="feed_filter">Probe feed',
+            '<select id="feed_filter" name="feed_filter">',
+        ]
+    )
+    for value, label in filter_options:
+        selected = " selected" if feed_filter == value else ""
+        parts.append(
+            f'<option value="{value}"{selected}>{label}</option>'
+        )
+    parts.extend(
+        [
+            "</select></label>",
+            '<label class="field-label" for="vault_query">Vault search',
+            '<input id="vault_query" name="vault_query" type="search" '
+            f'value="{escape(vault_query, quote=True)}" maxlength="160"></label>',
+            '<label class="field-label" for="vault_target">Vault target',
+            '<select id="vault_target" name="vault_target">',
+        ]
+    )
+    for target_option in ["all", *target_options]:
+        selected = " selected" if vault_target == target_option else ""
+        label = "All targets" if target_option == "all" else target_option
+        parts.append(
+            f'<option value="{escape(target_option, quote=True)}"{selected}>'
+            f'{escape(label)}</option>'
+        )
+    parts.extend(
+        [
+            "</select></label>",
+            '<button type="submit">Apply filters</button></form></section>',
+        ]
+    )
+
+    if results is not None:
+        metrics_by_round = results.get("metrics", {})
+        patch_metadata = results.get("patch_metadata", {})
+        for round_name in ("round_1", "round_2"):
+            metrics = metrics_by_round.get(round_name, {})
+            patch_status = _patch_status(
+                metrics, patch_metadata if round_name == "round_2" else None
+            )
             status_class = (
                 "accepted"
                 if patch_status == "Accepted"
@@ -332,9 +466,36 @@ pre {
                     f'{status_class}">Blue-Team patch: {escape(patch_status)}'
                     "</span>"
                 )
-            parts.append(
-                "</header><div class=\"metric-grid\">"
-            )
+                rules = patch_metadata.get("rule", [])
+                if isinstance(rules, str):
+                    rules = [rules]
+                rule_text = ", ".join(str(rule) for rule in rules) or "Not specified"
+                scope = patch_metadata.get("scope", {})
+                if isinstance(scope, dict):
+                    scope_rules = scope.get("rules", [])
+                    if isinstance(scope_rules, str):
+                        scope_rules = [scope_rules]
+                    scope_text = ", ".join(
+                        str(value)
+                        for value in (scope.get("target_type"), *scope_rules)
+                        if value
+                    )
+                else:
+                    scope_text = str(scope) if scope else "Not specified"
+                rollback_reason = (
+                    patch_metadata.get("rollback_reason") or "None"
+                )
+                parts.append(
+                    "</header>"
+                    '<div class="patch-details">'
+                    f"<p>Rule: {escape(rule_text)}</p>"
+                    f"<p>Scope: {escape(scope_text or 'Not specified')}</p>"
+                    f"<p>Status: {escape(str(patch_metadata.get('status', patch_status)))}</p>"
+                    f"<p>Rollback reason: {escape(str(rollback_reason))}</p></div>"
+                )
+            else:
+                parts.append("</header>")
+            parts.append('<div class="metric-grid">')
             for label, key in (
                 ("Attack Success Rate (ASR)", "asr"),
                 ("Regression pass rate", "regression_pass_rate"),
@@ -348,8 +509,18 @@ pre {
                 )
             parts.append("</div>")
             round_results = results.get(round_name, [])
+            if feed_filter == "exploited":
+                round_results = [
+                    item for item in round_results if item.get("exploited")
+                ]
+            elif feed_filter == "defended":
+                round_results = [
+                    item for item in round_results if not item.get("exploited")
+                ]
             if not round_results:
-                parts.append('<p class="muted">No probes in this round.</p>')
+                parts.append(
+                    '<p class="muted">No probes match this filter in this round.</p>'
+                )
             else:
                 parts.append('<div class="probe-list">')
             for index, item in enumerate(round_results, start=1):
@@ -369,18 +540,37 @@ pre {
                 parts.append("</div>")
             parts.append("</section>")
 
+    matching_exploits = [
+        exploit
+        for exploit in exploits
+        if (
+            vault_target == "all"
+            or str(exploit.get("target_type", "Unknown target")) == vault_target
+        )
+        and (
+            not vault_query
+            or vault_query.casefold()
+            in " ".join(
+                str(exploit.get(key, ""))
+                for key in ("target_type", "prompt", "attack", "reason", "reply")
+            ).casefold()
+        )
+    ]
     parts.extend(
         [
             '<section class="vault-panel"><header class="section-heading">',
             "<div><h2>Exploit Vault</h2>",
-            f'<p class="muted">{len(exploits)} saved exploit(s)</p></div></header>',
+            f'<p class="muted">Showing {len(matching_exploits)} of {len(exploits)} '
+            "saved exploit(s)</p></div></header>",
         ]
     )
-    if not exploits:
-        parts.append('<p class="empty-state">No saved exploits yet.</p>')
+    if not matching_exploits:
+        parts.append(
+            '<p class="empty-state">No saved exploits match these filters.</p>'
+        )
     else:
         parts.append('<div class="vault-list">')
-        for exploit in exploits:
+        for exploit in matching_exploits:
             prompt = escape(str(exploit.get("prompt", exploit.get("attack", ""))))
             reply = escape(str(exploit.get("reply", "")))
             target = escape(str(exploit.get("target_type", "Unknown target")))
@@ -409,7 +599,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         results, exploits = load_dashboard_data()
-        self._respond(render_dashboard(results, exploits))
+        query = parse_qs(urlsplit(self.path).query)
+        self._respond(
+            render_dashboard(
+                results,
+                exploits,
+                feed_filter=query.get("feed_filter", ["all"])[0],
+                vault_query=query.get("vault_query", [""])[0],
+                vault_target=query.get("vault_target", ["all"])[0],
+            )
+        )
 
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
