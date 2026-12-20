@@ -15,7 +15,7 @@ defensive changes in a second round.
 | **1 - Core evaluation loop** | Gemini-backed `ShopGuardTarget`, e-commerce test prompts, safety gate, deterministic judging, conditional Blue-Team patching, and per-round ASR. |
 | **2 - HTTP targets** | `HttpTargetAdapter`, a local web sandbox, and HTTP target selection in `arena.py`. |
 | **3 - Exploit and utility gates** | Persist discovered exploits, replay them against candidate patches, reject patches that fail regression or benign utility checks, and report per-round ASR and pass rates. |
-| **4 - Dashboard** | A dependency-free local browser dashboard for running the arena and reviewing saved metrics and exploits. |
+| **4 - Dashboard** | A dependency-free local browser dashboard for running the arena, filtering probe results and saved exploits, and reviewing round metrics and patch decisions. |
 | **Status** | Phases 1-4 complete. Deployment and later-phase features are out of scope. |
 
 ## Architecture
@@ -160,9 +160,9 @@ regression replay, benign utility checks, and a local dashboard.
 
 ### Phase 4 - Dashboard and benchmarks
 
-- [`app.py`](app.py) serves a local dashboard on `127.0.0.1:8501` for running
-  evaluations and reviewing round metrics, verdicts, patch status, and vault
-  entries.
+- [`app.py`](app.py) serves a local dashboard on `127.0.0.1:8501` for running evaluations
+  and reviewing round metrics, verdicts, patch rule/scope and rollback details,
+  with probe-feed and exploit-vault filters.
 - [`benchmark.py`](benchmark.py) runs repeatable evaluations across either or
   both targets and summarizes Round 2 ASR, regression, and benign pass rates.
 
