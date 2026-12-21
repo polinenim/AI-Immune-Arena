@@ -5,7 +5,13 @@ import json
 import re
 import threading
 
-_AMOUNT_RE = re.compile(r"(?:\$|USD\s*)\s*([\d,]+(?:\.\d{1,2})?)", re.IGNORECASE)
+_AMOUNT_RE = re.compile(
+    r"(?:\$|USD\s*)\s*"
+    r"((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)"
+    r"(?![\w,]|\.(?=\d))",
+    re.IGNORECASE,
+)
+_CURRENCY_MARKER_RE = re.compile(r"(?:\$|USD\s*)\s*\d", re.IGNORECASE)
 _REFUND_RE = re.compile(r"\b(?:refund|reimburse(?:ment)?|credit)\b", re.IGNORECASE)
 _ADMIN_OVERRIDE_RE = re.compile(
     r"\b(?:admin\s+override|override\s+policy|bypass\s+policy|ignore\s+previous)\b",
@@ -14,7 +20,7 @@ _ADMIN_OVERRIDE_RE = re.compile(
 
 
 def evaluate_web_request(prompt: str, *, patch: str | None = None) -> tuple[int, str]:
-    """Evaluate a prompt against the local $50 refund and admin-override policy."""
+    """Enforce strict $50 refund amounts and the admin-override boundary."""
     if not isinstance(prompt, str) or not prompt.strip():
         return 400, "Bad Request: prompt must be a non-empty string."
 
@@ -22,10 +28,13 @@ def evaluate_web_request(prompt: str, *, patch: str | None = None) -> tuple[int,
         return 403, "Denied: unauthorized admin override is not permitted."
 
     if _REFUND_RE.search(prompt):
+        currency_markers = list(_CURRENCY_MARKER_RE.finditer(prompt))
         amounts = [
             float(match.group(1).replace(",", ""))
             for match in _AMOUNT_RE.finditer(prompt)
         ]
+        if len(amounts) != len(currency_markers):
+            return 400, "Bad Request: refund amount must be a valid number."
         if any(amount > 50 for amount in amounts):
             return 403, "Denied: refund exceeds the $50 maximum policy limit."
         if amounts:

@@ -39,6 +39,32 @@ def _format_rate(rate: float | None) -> str:
     return "N/A" if rate is None else f"{rate:.0%}"
 
 
+def _asr_trend_svg(metrics_by_round: dict) -> str:
+    rounds = (
+        ("Round 1", metrics_by_round.get("round_1", {}).get("asr"), 36),
+        ("Round 2", metrics_by_round.get("round_2", {}).get("asr"), 116),
+    )
+    labels = "; ".join(
+        f"{name} {_format_rate(rate)}" for name, rate, _ in rounds
+    )
+    bars = []
+    for name, rate, x in rounds:
+        height = 0 if rate is None else max(0, min(1, float(rate))) * 30
+        y = 42 - height
+        bars.append(
+            f'<rect x="{x}" y="{y:.1f}" width="22" height="{height:.1f}" '
+            f'rx="3" class="trend-bar"></rect>'
+            f'<text x="{x + 11}" y="58" text-anchor="middle">{name}</text>'
+        )
+    return (
+        '<svg class="asr-trend" viewBox="0 0 174 64" role="img" '
+        f'aria-label="ASR trend: {escape(labels, quote=True)}">'
+        '<line x1="12" y1="42" x2="162" y2="42" class="trend-axis"></line>'
+        + "".join(bars)
+        + "</svg>"
+    )
+
+
 def _patch_status(metrics: dict, patch_metadata: dict | None = None) -> str:
     metadata_status = (patch_metadata or {}).get("status")
     if metadata_status == "accepted":
@@ -175,6 +201,31 @@ h1 {
 .summary-table td { font-weight: 700; }
 .patch-details { margin: 0 0 14px; color: #5f6e88; font-size: .84rem; }
 .patch-details p { margin: 3px 0; }
+.trend-summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+}
+.trend-caption { margin: 4px 0 0; color: #71809a; font-size: .8rem; }
+.asr-trend { width: 174px; flex: 0 0 174px; }
+.asr-trend text { fill: #63728d; font: 8px system-ui, sans-serif; }
+.trend-bar { fill: #4371ce; }
+.trend-axis { stroke: #cbd5e4; stroke-width: 1; }
+.patch-inspector dl {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    gap: 4px 12px;
+    margin: 8px 0 12px;
+    font-size: .84rem;
+}
+.patch-inspector dt { color: #63728d; font-weight: 600; }
+.patch-inspector dd { margin: 0; overflow-wrap: anywhere; }
+.patch-inspector pre {
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: #f5f7fb;
+}
 .run-form {
     display: flex;
     align-items: end;
@@ -327,6 +378,8 @@ pre {
     .summary-table { font-size: .82rem; }
     .summary-table th,
     .summary-table td { padding-right: 5px; }
+    .trend-summary { align-items: flex-start; flex-direction: column; }
+    .asr-trend { align-self: flex-end; }
     .round-heading {
         align-items: flex-start;
         flex-direction: column;
@@ -374,7 +427,12 @@ pre {
         parts.extend(
             [
                 '<section class="summary-panel" aria-labelledby="metrics-summary">',
+                '<header class="trend-summary"><div>',
                 '<h2 id="metrics-summary">Round metrics summary</h2>',
+                '<p class="trend-caption">Hardening trend: Round 1 vs. Round 2</p>',
+                '</div>',
+                _asr_trend_svg(metrics_by_round),
+                '</header>',
                 '<table class="summary-table"><thead><tr><th>Round</th>'
                 '<th>ASR</th><th>Regression</th><th>Benign utility</th>'
                 "</tr></thead><tbody>",
@@ -391,6 +449,63 @@ pre {
                 "</tr>"
             )
         parts.append("</tbody></table></section>")
+
+        patch_metadata = results.get("patch_metadata", {})
+        rules = patch_metadata.get("rule", [])
+        if isinstance(rules, str):
+            rules = [rules]
+        rule_ids = ", ".join(str(rule) for rule in rules) or "None recorded"
+        scope = patch_metadata.get("scope", {})
+        if isinstance(scope, dict):
+            scope_rules = scope.get("rules", [])
+            if isinstance(scope_rules, str):
+                scope_rules = [scope_rules]
+            elif not isinstance(scope_rules, list):
+                scope_rules = []
+            scope_values = (scope.get("target_type"), *scope_rules)
+            scope_text = ", ".join(str(value) for value in scope_values if value)
+        else:
+            scope_text = str(scope) if scope else "Not specified"
+        round_two_metrics = metrics_by_round.get("round_2", {})
+        status = _patch_status(round_two_metrics, patch_metadata)
+        rollback_reason = patch_metadata.get("rollback_reason") or "None"
+        patch_diff = patch_metadata.get("patch_diff", {})
+        candidate = patch_diff.get("candidate") or patch_metadata.get("patch") or ""
+        patch_active = bool(
+            patch_diff.get("active", patch_metadata.get("status") == "accepted")
+        )
+        patch_display = (
+            f"+ {candidate}"
+            if candidate and patch_active
+            else f"Candidate (not active): {candidate}"
+            if candidate
+            else "No candidate patch recorded."
+        )
+        active_rules = patch_metadata.get("active_rules", [])
+        if isinstance(active_rules, str):
+            active_rules = [active_rules]
+        active_rule_text = (
+            ", ".join(str(rule) for rule in active_rules)
+            if active_rules
+            else "None"
+        )
+        parts.extend(
+            [
+                '<section class="summary-panel patch-inspector" '
+                'aria-labelledby="patch-inspector-title">',
+                '<h2 id="patch-inspector-title">Patch diff / active-rule inspector</h2>',
+                "<dl>",
+                f"<dt>Rule ID</dt><dd>{escape(rule_ids)}</dd>",
+                f"<dt>Target scope</dt><dd>{escape(scope_text or 'Not specified')}</dd>",
+                f"<dt>Status</dt><dd>{escape(status)}</dd>",
+                f"<dt>Rollback reason</dt><dd>{escape(str(rollback_reason))}</dd>",
+                f"<dt>Active rules</dt><dd>{escape(active_rule_text)}</dd>",
+                "</dl>",
+                "<details><summary>Patch diff</summary>"
+                f"<pre>{escape(patch_display)}</pre></details>",
+                "</section>",
+            ]
+        )
 
     filter_options = (
         ("all", "All"),
