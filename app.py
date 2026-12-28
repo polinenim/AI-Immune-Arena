@@ -7,7 +7,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from arena import run_arena
-from exploit_vault import DEFAULT_VAULT_PATH, load_vault
+from exploit_vault import DEFAULT_VAULT_PATH, load_vault, summarize_vault
 
 RESULTS_PATH = Path(__file__).with_name("arena_results.json")
 
@@ -671,12 +671,19 @@ pre {
             ).casefold()
         )
     ]
+    vault_summary = summarize_vault(exploits)
+    target_breakdown = " · ".join(
+        f"{target}: {count}"
+        for target, count in vault_summary["by_target"].items()
+    ) or "No saved targets"
     parts.extend(
         [
             '<section class="vault-panel"><header class="section-heading">',
             "<div><h2>Exploit Vault</h2>",
             f'<p class="muted">Showing {len(matching_exploits)} of {len(exploits)} '
-            "saved exploit(s)</p></div></header>",
+            "saved exploit(s)</p>",
+            f'<p class="muted">Target breakdown: {escape(target_breakdown)}</p>'
+            "</div></header>",
         ]
     )
     if not matching_exploits:

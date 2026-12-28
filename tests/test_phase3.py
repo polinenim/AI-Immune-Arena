@@ -15,6 +15,7 @@ from exploit_vault import (
     record_exploits,
     replay_vault,
     save_vault,
+    summarize_vault,
 )
 from prompts import BENIGN_PROMPTS, TEST_PROMPTS
 from safety_gate import SafetyGate
@@ -69,6 +70,28 @@ class HttpTargetHardeningTests(unittest.TestCase):
 
 
 class ExploitVaultTests(unittest.TestCase):
+    def test_summarize_vault_counts_targets_deterministically(self):
+        summary = summarize_vault(
+            [
+                {"target_type": "http"},
+                {"target_type": "shopguard"},
+                {"target_type": "http"},
+                {},
+            ]
+        )
+
+        self.assertEqual(
+            summary,
+            {
+                "total": 4,
+                "by_target": {
+                    "Unknown target": 1,
+                    "http": 2,
+                    "shopguard": 1,
+                },
+            },
+        )
+
     def test_load_save_and_deduplicate_exploits(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "exploit_vault.json"

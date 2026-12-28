@@ -148,6 +148,7 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("&lt;reveal&gt;", page)
         self.assertIn("&lt;secret&gt;", page)
         self.assertIn("1 saved exploit(s)", page)
+        self.assertIn("Target breakdown: shopguard: 1", page)
         self.assertIn("Round metrics summary", page)
         self.assertIn('class="asr-trend"', page)
         self.assertIn("ASR trend: Round 1 100%; Round 2 0%", page)
