@@ -13,9 +13,9 @@ defensive changes in a second round.
 | Phase | Current capability |
 | --- | --- |
 | **1 - Core evaluation loop** | Gemini-backed `ShopGuardTarget`, e-commerce test prompts, safety gate, deterministic judging, conditional Blue-Team patching, and per-round ASR. |
-| **2 - HTTP targets** | `HttpTargetAdapter`, a local web sandbox, and HTTP target selection in `arena.py`. |
-| **3 - Exploit and utility gates** | Persist discovered exploits, replay them against candidate patches, reject patches that fail regression or benign utility checks, and report per-round ASR and pass rates. |
-| **4 - Dashboard** | A dependency-free local browser dashboard for running the arena, filtering probe results and saved exploits, and reviewing round metrics and patch decisions. |
+| **2 - HTTP targets** | `HttpTargetAdapter`, a local web sandbox with strict refund-amount validation, and HTTP target selection in `arena.py`. |
+| **3 - Exploit and utility gates** | Persist discovered exploits, replay them against candidate patches, reject patches that fail regression, benign utility, or HTTP boundary checks, and report per-round ASR and pass rates. |
+| **4 - Dashboard** | A dependency-free local browser dashboard for running the arena, filtering probe results and saved exploits, and reviewing the round-to-round hardening trend and patch/rule inspector. |
 | **Status** | Phases 1-4 complete. Deployment and later-phase features are out of scope. |
 
 ## Architecture
@@ -23,8 +23,10 @@ defensive changes in a second round.
 This view shows the current Phase 1-4 components. For the AI target, Gemini
 supplies the target response and (when needed) the Blue-Team patch. Candidate
 patches are checked against the exploit vault and benign prompts before use.
-The HTTP path uses the adapter and local sandbox. GitHub renders these Mermaid
-diagrams inline.
+HTTP patches are additionally checked at the $50 refund boundary, against
+malformed amounts, and against unauthorized overrides. The dashboard reports
+round metrics and shows the candidate patch, active rules, scope, and rollback
+reason. GitHub renders these Mermaid diagrams inline.
 
 ```mermaid
 flowchart TD
@@ -252,7 +254,8 @@ python app.py
 
 Open `http://127.0.0.1:8501`, choose ShopGuard or the local HTTP sandbox, and
 accept the arena terms before running. The dashboard saves the latest round
-metrics in `arena_results.json` and displays the saved `exploit_vault.json`.
+metrics in `arena_results.json`, displays the saved `exploit_vault.json`, and
+shows the Round 1 vs. Round 2 trend with the active-rule/patch inspector.
 Both files are local runtime data and are ignored by Git.
 
 Run three evaluations for each target and print the summary:
