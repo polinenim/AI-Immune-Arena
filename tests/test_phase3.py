@@ -98,6 +98,8 @@ class ExploitVaultTests(unittest.TestCase):
             self.assertEqual(load_vault(path), [])
             path.write_text("", encoding="utf-8")
             self.assertEqual(load_vault(path), [])
+            path.write_text("{invalid json", encoding="utf-8")
+            self.assertEqual(load_vault(path), [])
             path.write_text('{"not": "a list"}', encoding="utf-8")
             self.assertEqual(load_vault(path), [])
 
