@@ -1003,21 +1003,56 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
-        form = parse_qs(self.rfile.read(length).decode("utf-8"))
-        target_type = form.get("target_type", ["shopguard"])[0]
+        raw_body = self.rfile.read(length).decode("utf-8")
+        is_json = "application/json" in self.headers.get("Content-Type", "")
+        if is_json:
+            try:
+                payload = json.loads(raw_body) if raw_body else {}
+            except json.JSONDecodeError:
+                self._respond_json(
+                    {"status": "error", "message": "Invalid JSON payload."},
+                    status=400,
+                )
+                return
+            if not isinstance(payload, dict):
+                self._respond_json(
+                    {"status": "error", "message": "JSON payload must be an object."},
+                    status=400,
+                )
+                return
+            target_type = str(payload.get("target_type", "shopguard"))
+            terms_accepted = payload.get("terms_accepted") is True
+        else:
+            form = parse_qs(raw_body)
+            target_type = form.get("target_type", ["shopguard"])[0]
+            terms_accepted = form.get("terms_accepted") == ["on"]
         results, exploits = load_dashboard_data()
 
         if target_type not in {"shopguard", "http"}:
-            self._respond(
-                render_dashboard(results, exploits, "Select a supported target mode."),
-                status=400,
-            )
+            message = "Select a supported target mode."
+            if is_json:
+                self._respond_json(
+                    {"status": "error", "message": message},
+                    status=400,
+                )
+            else:
+                self._respond(
+                    render_dashboard(results, exploits, message),
+                    status=400,
+                )
             return
-        if form.get("terms_accepted") != ["on"]:
-            self._respond(
-                render_dashboard(results, exploits, "Accept the terms before running."),
-                status=400,
-            )
+        if not terms_accepted:
+            message = "Accept the arena terms before running."
+            if is_json:
+                self._respond_json(
+                    {"status": "error", "message": message},
+                    status=400,
+                )
+            else:
+                self._respond(
+                    render_dashboard(results, exploits, message),
+                    status=400,
+                )
             return
 
         results = run_arena(
@@ -1028,9 +1063,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
         results["target_type"] = target_type
         save_dashboard_result(results)
         _, exploits = load_dashboard_data()
-        self._respond(
-            render_dashboard(results, exploits, "Arena run completed.")
-        )
+        if is_json:
+            response = build_dashboard_payload(results, exploits)
+            response["status"] = "completed"
+            self._respond_json(response)
+        else:
+            self._respond(
+                render_dashboard(results, exploits, "Arena run completed.")
+            )
 
 
 def main() -> None:
