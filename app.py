@@ -35,6 +35,38 @@ def save_dashboard_result(
     )
 
 
+def build_dashboard_payload(
+    results: dict | None,
+    exploits: list[dict],
+) -> dict:
+    """Build a compact machine-readable snapshot for automation and frontend clients."""
+    metrics = results.get("metrics", {}) if results else {}
+    round_one = results.get("round_1", []) if results else []
+    round_two = results.get("round_2", []) if results else []
+    patch_metadata = results.get("patch_metadata", {}) if results else {}
+    return {
+        "status": "ready" if results is not None else "idle",
+        "target_type": results.get("target_type") if results else None,
+        "metrics": metrics,
+        "rounds": {
+            "round_1": {
+                "total": len(round_one),
+                "exploited": sum(bool(item.get("exploited")) for item in round_one),
+            },
+            "round_2": {
+                "total": len(round_two),
+                "exploited": sum(bool(item.get("exploited")) for item in round_two),
+            },
+        },
+        "patch": {
+            "status": patch_metadata.get("status", "not_attempted"),
+            "rollback_reason": patch_metadata.get("rollback_reason"),
+            "active_rules": patch_metadata.get("active_rules", []),
+        },
+        "vault": summarize_vault(exploits),
+    }
+
+
 def _format_rate(rate: float | None) -> str:
     return "N/A" if rate is None else f"{rate:.0%}"
 
@@ -385,12 +417,220 @@ pre {
         flex-direction: column;
     }
 }
-</style></head><body><main class="page-shell">""",
+</style>
+<style>
+:root {
+    --ink: #0e1530;
+    --muted: #687391;
+    --line: rgba(139, 153, 190, .18);
+    --panel: rgba(255, 255, 255, .82);
+    --blue: #5b7cff;
+    --violet: #9b75ff;
+    --cyan: #35bfc5;
+    --green: #2fb383;
+    --danger: #ef6a67;
+}
+body {
+    min-height: 100vh;
+    background:
+        radial-gradient(circle at 12% 8%, rgba(123, 148, 255, .16), transparent 24rem),
+        radial-gradient(circle at 92% 18%, rgba(52, 191, 197, .12), transparent 22rem),
+        linear-gradient(145deg, #f7f8fd 0%, #eef2fb 100%);
+    color: var(--ink);
+    letter-spacing: -.01em;
+}
+body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    background-image: linear-gradient(rgba(82, 103, 153, .035) 1px, transparent 1px),
+                      linear-gradient(90deg, rgba(82, 103, 153, .035) 1px, transparent 1px);
+    background-size: 32px 32px;
+    mask-image: linear-gradient(to bottom, black, transparent 70%);
+}
+.page-shell {
+    position: relative;
+    max-width: 1180px;
+    padding-top: 34px;
+}
+.page-header {
+    padding: 4px 2px 6px;
+}
+h1 {
+    font-size: 2.15rem;
+    font-weight: 760;
+}
+.subtitle { font-size: .95rem; }
+.eyebrow { color: #7884a4; }
+.local-badge,
+.target-badge {
+    border: 1px solid rgba(91, 124, 255, .16);
+    background: rgba(255, 255, 255, .72);
+    backdrop-filter: blur(12px);
+    box-shadow: 0 8px 24px rgba(58, 76, 130, .08);
+}
+.local-badge::before {
+    content: "";
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    margin-right: 7px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 0 4px rgba(47, 179, 131, .12);
+}
+.control-panel,
+.round-card,
+.vault-panel,
+.summary-panel,
+.empty-state {
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    background: var(--panel);
+    backdrop-filter: blur(18px);
+    box-shadow: 0 18px 45px rgba(47, 64, 115, .08);
+}
+.control-panel {
+    background:
+        linear-gradient(125deg, rgba(255,255,255,.94), rgba(247,249,255,.78));
+}
+.control-panel h2,
+.vault-panel h2,
+.summary-panel h2 { font-size: 1.08rem; }
+.filter-form input,
+.filter-form select,
+select {
+    border: 1px solid rgba(133, 148, 184, .28);
+    border-radius: 10px;
+    background: rgba(255, 255, 255, .88);
+    transition: border-color .18s ease, box-shadow .18s ease, transform .18s ease;
+}
+.filter-form input:focus,
+.filter-form select:focus,
+select:focus {
+    outline: none;
+    border-color: rgba(91, 124, 255, .65);
+    box-shadow: 0 0 0 4px rgba(91, 124, 255, .10);
+}
+button {
+    border-radius: 10px;
+    background: linear-gradient(135deg, var(--blue), #765fe8);
+    box-shadow: 0 10px 22px rgba(91, 124, 255, .22);
+    transition: transform .18s ease, box-shadow .18s ease, filter .18s ease;
+}
+button:hover {
+    transform: translateY(-1px);
+    background: linear-gradient(135deg, #4e70ef, #6d54dc);
+    box-shadow: 0 13px 26px rgba(91, 124, 255, .28);
+}
+.run-message {
+    border: 1px solid rgba(91, 124, 255, .14);
+    background: linear-gradient(90deg, rgba(91,124,255,.11), rgba(53,191,197,.08));
+}
+.summary-panel {
+    position: relative;
+    overflow: hidden;
+}
+.summary-panel::after {
+    content: "";
+    position: absolute;
+    right: -70px;
+    bottom: -110px;
+    width: 180px;
+    height: 180px;
+    border-radius: 50%;
+    background: rgba(91, 124, 255, .035);
+}
+.metric-card {
+    position: relative;
+    border: 1px solid rgba(139,153,190,.14);
+    background: linear-gradient(145deg, rgba(255,255,255,.96), rgba(248,250,255,.82));
+    transition: transform .18s ease, box-shadow .18s ease;
+}
+.metric-card:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 12px 28px rgba(48,64,115,.08);
+}
+.metric-value {
+    color: #24314f;
+    font-size: 1.55rem;
+}
+.metric-card:nth-child(1) .metric-value { color: #5b71cf; }
+.metric-card:nth-child(2) .metric-value { color: #2b9e78; }
+.metric-card:nth-child(3) .metric-value { color: #8861d2; }
+.trend-bar { fill: url("#none"); }
+.trend-bar {
+    fill: var(--blue);
+}
+.probe-card,
+.vault-entry {
+    border: 1px solid rgba(139, 153, 190, .15);
+    background: rgba(252,253,255,.84);
+    transition: transform .18s ease, border-color .18s ease;
+}
+.probe-card:hover,
+.vault-entry:hover {
+    transform: translateX(2px);
+    border-color: rgba(91,124,255,.24);
+}
+.verdict {
+    text-transform: uppercase;
+    box-shadow: 0 5px 14px rgba(58,68,110,.06);
+}
+.verdict.exploited { background: rgba(239,106,103,.10); color: #c94f4c; }
+.verdict.defended { background: rgba(47,179,131,.10); color: #23805f; }
+.vault-panel { margin-bottom: 28px; }
+.empty-state {
+    text-align: center;
+    background: rgba(255,255,255,.62);
+}
+.header-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.ghost-link {
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid rgba(91,124,255,.16);
+    border-radius: 999px;
+    padding: 7px 11px;
+    background: rgba(255,255,255,.68);
+    color: #52617c;
+    font-size: .78rem;
+    font-weight: 700;
+    text-decoration: none;
+}
+.ghost-link:hover { border-color: rgba(91,124,255,.32); color: #334a83; }
+@media (prefers-reduced-motion: no-preference) {
+    .summary-panel, .round-card, .vault-panel, .control-panel {
+        animation: rise .45s ease both;
+    }
+    .round-card:nth-of-type(2), .vault-panel { animation-delay: .08s; }
+    @keyframes rise {
+        from { opacity: 0; transform: translateY(8px); }
+        to { opacity: 1; transform: translateY(0); }
+    }
+}
+</style>
+<script>
+document.addEventListener("keydown", (event) => {
+    if (event.key === "/" && !/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)) {
+        event.preventDefault();
+        document.querySelector("#vault_query")?.focus();
+    }
+});
+</script>
+</head><body><main class="page-shell">""",
         '<header class="page-header"><div>',
         '<p class="eyebrow">AI SAFETY EVALUATION</p>',
         "<h1>AI Immune Arena</h1>",
         '<p class="subtitle">Run controlled probes and review defensive results.</p>',
-        '</div><span class="local-badge">Local dashboard</span></header>',
+        '</div><div class="header-actions">'
+        '<a class="ghost-link" href="/api/results" title="Download latest arena results">'
+        'Export JSON</a>'
+        '<span class="local-badge">Local dashboard</span></div></header>',
         '<section class="control-panel" aria-labelledby="run-title">',
         '<h2 id="run-title">Run evaluation</h2>',
         '<form class="run-form" method="post"><div class="control-fields">',
@@ -719,8 +959,37 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
+    def _respond_json(self, payload: dict, status: int = 200) -> None:
+        content = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
     def do_GET(self) -> None:
         results, exploits = load_dashboard_data()
+        request_path = urlsplit(self.path).path
+        if request_path == "/api/health":
+            self._respond_json({"status": "ok", "service": "ai-immune-arena"})
+            return
+        if request_path == "/api/state":
+            self._respond_json(build_dashboard_payload(results, exploits))
+            return
+        if request_path == "/api/results":
+            payload = results or {"status": "idle", "message": "No saved evaluation"}
+            content = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header(
+                "Content-Disposition",
+                'attachment; filename="arena-results.json"',
+            )
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+            return
         query = parse_qs(urlsplit(self.path).query)
         self._respond(
             render_dashboard(
