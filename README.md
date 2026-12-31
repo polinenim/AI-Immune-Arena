@@ -258,6 +258,19 @@ metrics in `arena_results.json`, displays the saved `exploit_vault.json`, and
 shows the Round 1 vs. Round 2 trend with the active-rule/patch inspector.
 Both files are local runtime data and are ignored by Git.
 
+The dashboard also exposes a small automation API:
+
+- `GET /api/health` reports service availability.
+- `GET /api/state` returns a compact metrics, patch, round, and vault snapshot.
+- `GET /api/results` downloads the latest complete arena result as JSON.
+- `POST /api/run` accepts `{"target_type":"http","terms_accepted":true}` or
+  `{"target_type":"shopguard","terms_accepted":true}` and returns the compact
+  post-run snapshot.
+
+Use `/` in the dashboard to jump to vault search. The interface includes
+responsive metric cards, probe and vault filters, patch diff inspection,
+target breakdowns, and JSON export.
+
 Run three evaluations for each target and print the summary:
 
 ```powershell

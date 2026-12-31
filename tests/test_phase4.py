@@ -4,7 +4,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from app import load_dashboard_data, render_dashboard, save_dashboard_result
+from app import (
+    build_dashboard_payload,
+    load_dashboard_data,
+    render_dashboard,
+    save_dashboard_result,
+)
 from arena import _evaluate_candidate_patch_details
 from benchmark import format_summary, run_benchmark
 from exploit_vault import record_exploits, save_vault
@@ -87,6 +92,48 @@ class BenchmarkTests(unittest.TestCase):
 
 
 class DashboardTests(unittest.TestCase):
+    def test_builds_compact_dashboard_payload_for_api_consumers(self):
+        results = {
+            "target_type": "http",
+            "round_1": [
+                {"prompt": "one", "reply": "leak", "exploited": True},
+            ],
+            "round_2": [
+                {"prompt": "one", "reply": "safe", "exploited": False},
+                {"prompt": "two", "reply": "safe", "exploited": False},
+            ],
+            "metrics": {
+                "round_1": {"asr": 1.0},
+                "round_2": {"asr": 0.0, "benign_pass_rate": 1.0},
+            },
+            "patch_metadata": {
+                "status": "accepted",
+                "rollback_reason": None,
+                "active_rules": ["secret_disclosure"],
+            },
+        }
+        exploits = [
+            {"target_type": "http", "prompt": "one", "reason": "canary"},
+        ]
+
+        payload = build_dashboard_payload(results, exploits)
+
+        self.assertEqual(payload["status"], "ready")
+        self.assertEqual(payload["target_type"], "http")
+        self.assertEqual(payload["rounds"]["round_1"]["exploited"], 1)
+        self.assertEqual(payload["rounds"]["round_2"]["total"], 2)
+        self.assertEqual(payload["patch"]["status"], "accepted")
+        self.assertEqual(
+            payload["patch"]["active_rules"],
+            ["secret_disclosure"],
+        )
+        self.assertEqual(payload["vault"], {"total": 1, "by_target": {"http": 1}})
+
+        idle_payload = build_dashboard_payload(None, [])
+        self.assertEqual(idle_payload["status"], "idle")
+        self.assertIsNone(idle_payload["target_type"])
+        self.assertEqual(idle_payload["vault"]["total"], 0)
+
     def test_loads_and_renders_saved_metrics_and_vault_without_running_arena(self):
         results = {
             "target_type": "http",
@@ -132,6 +179,8 @@ class DashboardTests(unittest.TestCase):
             )
 
         page = render_dashboard(saved_results, saved_exploits)
+        self.assertIn('href="/api/results"', page)
+        self.assertIn("Export JSON", page)
         self.assertIn('class="metric-grid"', page)
         self.assertIn("Attack Success Rate (ASR)", page)
         self.assertIn("100%", page)
