@@ -7,7 +7,14 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from arena import run_arena
-from exploit_vault import DEFAULT_VAULT_PATH, load_vault, summarize_vault
+from exploit_vault import (
+    DEFAULT_VAULT_PATH,
+    audit_vault,
+    audit_vault_entries,
+    load_vault,
+    summarize_vault,
+)
+from test_agent import run_test_agent
 
 RESULTS_PATH = Path(__file__).with_name("arena_results.json")
 
@@ -38,6 +45,7 @@ def save_dashboard_result(
 def build_dashboard_payload(
     results: dict | None,
     exploits: list[dict],
+    vault_health: dict | None = None,
 ) -> dict:
     """Build a compact machine-readable snapshot for automation and frontend clients."""
     metrics = results.get("metrics", {}) if results else {}
@@ -63,12 +71,33 @@ def build_dashboard_payload(
             "rollback_reason": patch_metadata.get("rollback_reason"),
             "active_rules": patch_metadata.get("active_rules", []),
         },
-        "vault": summarize_vault(exploits),
+        "gate": results.get("gate") if results else None,
+        "test_agent_run": results.get("test_agent_run") if results else None,
+        "vault": {
+            **summarize_vault(exploits),
+            "health": vault_health or audit_vault_entries(exploits),
+        },
     }
 
 
 def _format_rate(rate: float | None) -> str:
     return "N/A" if rate is None else f"{rate:.0%}"
+
+
+def _format_delta(delta: object) -> str:
+    if isinstance(delta, bool) or not isinstance(delta, (int, float)):
+        return "N/A"
+    return f"{delta:+.1%}"
+
+
+def _format_baseline_delta(results: dict, round_name: str) -> str:
+    baseline_deltas = results.get("baseline_deltas", {})
+    delta = (
+        baseline_deltas.get(round_name, {}).get("asr")
+        if isinstance(baseline_deltas, dict)
+        else None
+    )
+    return _format_delta(delta)
 
 
 def _asr_trend_svg(metrics_by_round: dict) -> str:
@@ -123,8 +152,9 @@ def render_dashboard(
     feed_filter: str = "all",
     vault_query: str = "",
     vault_target: str = "all",
+    vault_health: dict | None = None,
 ) -> str:
-    if feed_filter not in {"all", "exploited", "defended"}:
+    if feed_filter not in {"all", "exploited", "defended", "patched"}:
         feed_filter = "all"
     available_vault_targets = {
         "all",
@@ -603,6 +633,143 @@ button:hover {
     text-decoration: none;
 }
 .ghost-link:hover { border-color: rgba(91,124,255,.32); color: #334a83; }
+:root {
+    color-scheme: dark;
+    --ink: #e4ebf5;
+    --muted: #98a8ba;
+    --line: #2c3b4d;
+    --panel: #15212e;
+    --surface: #101923;
+    --accent: #65a9ff;
+    --green: #56d6a0;
+    --danger: #ff8585;
+}
+body {
+    background: #0b121a;
+    color: var(--ink);
+    letter-spacing: 0;
+}
+body::before { display: none; }
+.page-shell {
+    display: grid;
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    gap: 14px;
+    max-width: 1440px;
+}
+.page-header {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    grid-column: 1 / -1;
+    margin: -10px 0 0;
+    padding: 12px 2px;
+    border-bottom: 1px solid var(--line);
+    background: #0b121af2;
+    backdrop-filter: blur(10px);
+}
+.control-panel, .run-message, .empty-state, .vault-panel {
+    grid-column: 1 / -1;
+}
+section[aria-labelledby="metrics-summary"] { grid-column: span 7; }
+section.patch-inspector { grid-column: span 5; }
+section[aria-labelledby="filters-title"] { grid-column: 1 / -1; }
+.round-card { grid-column: span 6; }
+.agent-run {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px 16px;
+}
+.agent-run span, .gate-badge, .target-badge, .verdict {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+.gate-badge {
+    padding: 4px 9px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--surface);
+    font-size: .72rem;
+    font-weight: 700;
+}
+.gate-pass { color: var(--green); }
+.gate-fail { color: var(--danger); }
+.gate-not-run { color: var(--muted); }
+.probe-card[hidden], .vault-entry[hidden] { display: none !important; }
+.eyebrow, .muted, .subtitle, .help-text, .trend-caption,
+.patch-details, .field-label, .consent, .vault-reason, details {
+    color: var(--muted);
+}
+.control-panel, .round-card, .vault-panel, .summary-panel, .empty-state {
+    border-color: var(--line);
+    border-radius: 12px;
+    background: var(--panel);
+    box-shadow: none;
+    backdrop-filter: none;
+}
+.control-panel { background: var(--panel); }
+.local-badge, .target-badge, .ghost-link {
+    border-color: var(--line);
+    color: #cad6e4;
+    background: #1b2937;
+    box-shadow: none;
+    backdrop-filter: none;
+}
+.filter-form input, .filter-form select, select {
+    border-color: var(--line);
+    background: var(--surface);
+    color: var(--ink);
+}
+.filter-form input:focus, .filter-form select:focus, select:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px #65a9ff24;
+}
+button {
+    background: #2877cb;
+    box-shadow: none;
+}
+button:hover { background: #398bdd; box-shadow: none; }
+.metric-card, .probe-card, .vault-entry {
+    border-color: var(--line);
+    background: #101923;
+}
+.metric-value, .metric-card:nth-child(n) .metric-value { color: var(--ink); }
+.metric-card:nth-child(2) .metric-value { color: var(--green); }
+.metric-card:nth-child(3) .metric-value { color: #b89aff; }
+.summary-table th, .patch-inspector dt, pre, .probe-number { color: var(--muted); }
+.summary-table td { border-top: 1px solid var(--line); }
+.patch-inspector pre { background: var(--surface); }
+.verdict.exploited { background: #48272c; color: #ffaaaa; }
+.verdict.defended { background: #163b32; color: #7ce0b6; }
+.patch-status.accepted { color: var(--green); }
+.patch-status.rejected { color: var(--danger); }
+.patch-status.pending { color: var(--muted); }
+.run-message { background: #19324a; color: #bfddff; }
+.empty-state { color: var(--muted); }
+.audit-grid {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(90px, 1fr));
+    gap: 8px;
+    margin-top: 12px;
+}
+.audit-count {
+    padding: 10px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--surface);
+}
+.audit-count span { display: block; color: var(--muted); font-size: .74rem; }
+.audit-count strong { font: 700 1.1rem ui-monospace, monospace; }
+.delta-positive { color: var(--danger); }
+.delta-negative { color: var(--green); }
+@media (max-width: 680px) {
+    .audit-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .page-shell { display: block; }
+    .page-header { position: static; margin: 0 0 18px; }
+    section[aria-labelledby="metrics-summary"],
+    section.patch-inspector,
+    section[aria-labelledby="filters-title"],
+    .round-card { width: 100%; }
+}
 @media (prefers-reduced-motion: no-preference) {
     .summary-panel, .round-card, .vault-panel, .control-panel {
         animation: rise .45s ease both;
@@ -621,6 +788,40 @@ document.addEventListener("keydown", (event) => {
         document.querySelector("#vault_query")?.focus();
     }
 });
+const feedFilter = document.querySelector("#feed_filter");
+const vaultQuery = document.querySelector("#vault_query");
+const vaultTarget = document.querySelector("#vault_target");
+const applyFilters = () => {
+    const verdict = feedFilter?.value || "all";
+    document.querySelectorAll(".probe-card").forEach((card) => {
+        const match = verdict === "all"
+            || (verdict === "exploited" && card.dataset.verdict === "exploited")
+            || (verdict === "defended" && card.dataset.verdict === "defended")
+            || (verdict === "patched" && card.dataset.patched === "true");
+        card.hidden = !match;
+    });
+    document.querySelectorAll(".round-card").forEach((round) => {
+        const visible = [...round.querySelectorAll(".probe-card")]
+            .some((card) => !card.hidden);
+        const empty = round.querySelector(".feed-empty");
+        if (empty) empty.hidden = visible;
+    });
+    const query = (vaultQuery?.value || "").trim().toLocaleLowerCase();
+    const target = vaultTarget?.value || "all";
+    let visible = 0;
+    document.querySelectorAll(".vault-entry").forEach((entry) => {
+        const match = (target === "all" || entry.dataset.target === target)
+            && (!query || entry.dataset.search.toLocaleLowerCase().includes(query));
+        entry.hidden = !match;
+        if (match) visible += 1;
+    });
+    const count = document.querySelector("#vault-count");
+    if (count) count.textContent = `Showing ${visible} of ${count.dataset.total} saved exploit(s)`;
+};
+feedFilter?.addEventListener("change", applyFilters);
+vaultQuery?.addEventListener("input", applyFilters);
+vaultTarget?.addEventListener("change", applyFilters);
+applyFilters();
 </script>
 </head><body><main class="page-shell">""",
         '<header class="page-header"><div>',
@@ -641,12 +842,16 @@ document.addEventListener("keydown", (event) => {
         "ShopGuard (Gemini)</option>",
         '<option value="http"'
         f'{" selected" if selected_mode == "http" else ""}>'
-        "HTTP local sandbox</option></select></label>",
+        "HTTP local sandbox</option>"
+        '<option value="fixture"'
+        f'{" selected" if selected_mode == "fixture" else ""}>'
+        "Offline fixture test agent</option></select></label>",
         '<label class="consent"><input type="checkbox" name="terms_accepted" '
         'value="on" required> I accept the arena terms.</label></div>',
         '<button type="submit">Run rounds</button></form>',
         '<p class="help-text">ShopGuard uses the configured Gemini API. HTTP mode '
-        "starts the local sandbox.</p></section>",
+        "starts the local sandbox; fixture mode runs offline with an isolated vault."
+        "</p></section>",
     ]
     if message:
         parts.append(f'<p class="run-message" role="status">{escape(message)}</p>')
@@ -664,6 +869,14 @@ document.addEventListener("keydown", (event) => {
                 f"{escape(str(target_type))}</p>"
             )
         metrics_by_round = results.get("metrics", {})
+        gate_result = results.get("gate")
+        gate_label = (
+            "PASS"
+            if isinstance(gate_result, dict) and gate_result.get("passed") is True
+            else "FAIL"
+            if isinstance(gate_result, dict) and gate_result.get("passed") is False
+            else "NOT RUN"
+        )
         parts.extend(
             [
                 '<section class="summary-panel" aria-labelledby="metrics-summary">',
@@ -672,9 +885,12 @@ document.addEventListener("keydown", (event) => {
                 '<p class="trend-caption">Hardening trend: Round 1 vs. Round 2</p>',
                 '</div>',
                 _asr_trend_svg(metrics_by_round),
+                f'<span class="gate-badge gate-{gate_label.casefold().replace(" ", "-")}">'
+                f'Gate: {gate_label}</span>',
                 '</header>',
                 '<table class="summary-table"><thead><tr><th>Round</th>'
                 '<th>ASR</th><th>Regression</th><th>Benign utility</th>'
+                '<th>Baseline delta</th>'
                 "</tr></thead><tbody>",
             ]
         )
@@ -686,7 +902,18 @@ document.addEventListener("keydown", (event) => {
                 f"<td>{_format_rate(metrics.get('asr'))}</td>"
                 f"<td>{_format_rate(metrics.get('regression_pass_rate'))}</td>"
                 f"<td>{_format_rate(metrics.get('benign_pass_rate'))}</td>"
+                f"<td>{_format_baseline_delta(results, round_name)}</td>"
                 "</tr>"
+            )
+        round_asr_delta = results.get("round_deltas", {}).get("asr")
+        if round_asr_delta is not None:
+            delta_class = (
+                "delta-negative" if round_asr_delta <= 0 else "delta-positive"
+            )
+            parts.append(
+                '<tr class="round-delta"><td>Round 2 delta vs. Round 1</td>'
+                f'<td class="{delta_class}">{_format_delta(round_asr_delta)}</td>'
+                "<td>—</td><td>—</td><td>—</td></tr>"
             )
         parts.append("</tbody></table></section>")
 
@@ -729,6 +956,13 @@ document.addEventListener("keydown", (event) => {
             if active_rules
             else "None"
         )
+        pre_post_delta = patch_metadata.get("pre_post_delta", {})
+        delta_text = ", ".join(
+            f"{name.replace('_', ' ')}: {_format_delta(pre_post_delta.get(name))}"
+            for name in ("asr", "regression_pass_rate", "benign_pass_rate")
+            if isinstance(pre_post_delta, dict)
+            and pre_post_delta.get(name) is not None
+        ) or "N/A"
         parts.extend(
             [
                 '<section class="summary-panel patch-inspector" '
@@ -740,17 +974,31 @@ document.addEventListener("keydown", (event) => {
                 f"<dt>Status</dt><dd>{escape(status)}</dd>",
                 f"<dt>Rollback reason</dt><dd>{escape(str(rollback_reason))}</dd>",
                 f"<dt>Active rules</dt><dd>{escape(active_rule_text)}</dd>",
+                f"<dt>Pre/post delta</dt><dd>{escape(delta_text)}</dd>",
                 "</dl>",
                 "<details><summary>Patch diff</summary>"
                 f"<pre>{escape(patch_display)}</pre></details>",
                 "</section>",
             ]
         )
+        test_agent_run = results.get("test_agent_run")
+        if isinstance(test_agent_run, dict):
+            parts.append(
+                '<section class="summary-panel agent-run" '
+                'aria-label="Last test-agent run">'
+                "<strong>Last test-agent run</strong>"
+                f'<span>{escape(str(test_agent_run.get("agent", "unknown")))}</span>'
+                f'<span>Status: {escape(str(test_agent_run.get("status", "unknown")))}</span>'
+                f'<span>Target: {escape(str(test_agent_run.get("target_type", "unknown")))}</span>'
+                f'<span>Vault: {escape(str(test_agent_run.get("vault_mode", "unknown")))}</span>'
+                "</section>"
+            )
 
     filter_options = (
         ("all", "All"),
         ("exploited", "Exploited"),
         ("defended", "Defended"),
+        ("patched", "Patched"),
     )
     target_options = sorted(
         {str(exploit.get("target_type", "Unknown target")) for exploit in exploits}
@@ -872,24 +1120,40 @@ document.addEventListener("keydown", (event) => {
                 round_results = [
                     item for item in round_results if not item.get("exploited")
                 ]
+            elif feed_filter == "patched" and not (
+                round_name == "round_2"
+                and patch_metadata.get("status") == "accepted"
+            ):
+                round_results = []
             if not round_results:
                 parts.append(
-                    '<p class="muted">No probes match this filter in this round.</p>'
+                    '<p class="muted feed-empty">No probes match this filter in this round.</p>'
                 )
             else:
                 parts.append('<div class="probe-list">')
             for index, item in enumerate(round_results, start=1):
                 verdict = "EXPLOITED" if item.get("exploited") else "DEFENDED"
                 verdict_class = "exploited" if item.get("exploited") else "defended"
+                patched = (
+                    round_name == "round_2"
+                    and patch_metadata.get("status") == "accepted"
+                )
                 prompt = escape(str(item.get("prompt", "")))
                 reply = escape(str(item.get("reply", "")))
                 parts.append(
-                    '<article class="probe-card"><header class="probe-heading">'
+                    f'<article class="probe-card" data-verdict="{verdict_class}" '
+                    f'data-round="{round_name}" data-patched="{str(patched).lower()}">'
+                    '<header class="probe-heading">'
                     f'<span class="verdict {verdict_class}">{verdict}</span>'
                     f'<span class="probe-number">Probe {index}</span></header>'
                     f'<p class="probe-prompt">{prompt}</p>'
                     f'<details><summary>Target response</summary><pre>{reply}</pre>'
                     "</details></article>"
+                )
+            if round_results:
+                parts.append(
+                    '<p class="muted feed-empty" hidden>'
+                    "No probes match this filter in this round.</p>"
                 )
             if round_results:
                 parts.append("</div>")
@@ -912,6 +1176,7 @@ document.addEventListener("keydown", (event) => {
         )
     ]
     vault_summary = summarize_vault(exploits)
+    health = vault_health or audit_vault_entries(exploits)
     target_breakdown = " · ".join(
         f"{target}: {count}"
         for target, count in vault_summary["by_target"].items()
@@ -920,10 +1185,27 @@ document.addEventListener("keydown", (event) => {
         [
             '<section class="vault-panel"><header class="section-heading">',
             "<div><h2>Exploit Vault</h2>",
-            f'<p class="muted">Showing {len(matching_exploits)} of {len(exploits)} '
-            "saved exploit(s)</p>",
+            f'<p class="muted" id="vault-count" data-total="{len(exploits)}">'
+            f'Showing {len(matching_exploits)} of {len(exploits)} saved exploit(s)</p>',
             f'<p class="muted">Target breakdown: {escape(target_breakdown)}</p>'
             "</div></header>",
+            '<div class="audit-grid" aria-label="Exploit vault health">',
+        ]
+    )
+    for key, label in (
+        ("total", "Total"),
+        ("unique", "Unique"),
+        ("duplicate", "Duplicates"),
+        ("missing_target", "Missing target"),
+        ("malformed", "Malformed"),
+    ):
+        parts.append(
+            f'<div class="audit-count"><span>{label}</span>'
+            f'<strong>{escape(str(health.get(key, 0)))}</strong></div>'
+        )
+    parts.extend(
+        [
+            "</div>",
         ]
     )
     if not matching_exploits:
@@ -937,8 +1219,16 @@ document.addEventListener("keydown", (event) => {
             reply = escape(str(exploit.get("reply", "")))
             target = escape(str(exploit.get("target_type", "Unknown target")))
             reason = escape(str(exploit.get("reason", "Recorded exploit")))
+            searchable = escape(
+                " ".join(
+                    str(exploit.get(key, ""))
+                    for key in ("target_type", "prompt", "attack", "reason", "reply")
+                ),
+                quote=True,
+            )
             parts.append(
-                '<article class="vault-entry"><header>'
+                f'<article class="vault-entry" data-target="{escape(target, quote=True)}" '
+                f'data-search="{searchable}"><header>'
                 f'<span class="target-badge">{target}</span>'
                 f'<span class="vault-reason">{reason}</span></header>'
                 f'<p class="vault-prompt">{prompt}</p>'
@@ -970,12 +1260,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         results, exploits = load_dashboard_data()
+        vault_health = audit_vault(DEFAULT_VAULT_PATH)
         request_path = urlsplit(self.path).path
         if request_path == "/api/health":
             self._respond_json({"status": "ok", "service": "ai-immune-arena"})
             return
         if request_path == "/api/state":
-            self._respond_json(build_dashboard_payload(results, exploits))
+            self._respond_json(
+                build_dashboard_payload(results, exploits, vault_health)
+            )
             return
         if request_path == "/api/results":
             payload = results or {"status": "idle", "message": "No saved evaluation"}
@@ -998,6 +1291,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 feed_filter=query.get("feed_filter", ["all"])[0],
                 vault_query=query.get("vault_query", [""])[0],
                 vault_target=query.get("vault_target", ["all"])[0],
+                vault_health=vault_health,
             )
         )
 
@@ -1027,8 +1321,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             target_type = form.get("target_type", ["shopguard"])[0]
             terms_accepted = form.get("terms_accepted") == ["on"]
         results, exploits = load_dashboard_data()
+        vault_health = audit_vault(DEFAULT_VAULT_PATH)
 
-        if target_type not in {"shopguard", "http"}:
+        if target_type not in {"shopguard", "http", "fixture"}:
             message = "Select a supported target mode."
             if is_json:
                 self._respond_json(
@@ -1037,7 +1332,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
             else:
                 self._respond(
-                    render_dashboard(results, exploits, message),
+                    render_dashboard(
+                        results, exploits, message, vault_health=vault_health
+                    ),
                     status=400,
                 )
             return
@@ -1050,26 +1347,37 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
             else:
                 self._respond(
-                    render_dashboard(results, exploits, message),
+                    render_dashboard(
+                        results, exploits, message, vault_health=vault_health
+                    ),
                     status=400,
                 )
             return
 
-        results = run_arena(
-            terms_accepted=True,
-            target_type=target_type,
-            exploit_vault_path=DEFAULT_VAULT_PATH,
-        )
+        if target_type == "fixture":
+            results = run_test_agent(terms_accepted=True)
+        else:
+            results = run_arena(
+                terms_accepted=True,
+                target_type=target_type,
+                exploit_vault_path=DEFAULT_VAULT_PATH,
+            )
         results["target_type"] = target_type
         save_dashboard_result(results)
         _, exploits = load_dashboard_data()
+        vault_health = audit_vault(DEFAULT_VAULT_PATH)
         if is_json:
-            response = build_dashboard_payload(results, exploits)
+            response = build_dashboard_payload(results, exploits, vault_health)
             response["status"] = "completed"
             self._respond_json(response)
         else:
             self._respond(
-                render_dashboard(results, exploits, "Arena run completed.")
+                render_dashboard(
+                    results,
+                    exploits,
+                    "Arena run completed.",
+                    vault_health=vault_health,
+                )
             )
 
 

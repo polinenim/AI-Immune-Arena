@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from arena import _evaluate_candidate_patch, run_arena
 from exploit_vault import (
+    audit_vault,
     check_benign_utility,
     load_exploits,
     load_vault,
@@ -70,6 +71,48 @@ class HttpTargetHardeningTests(unittest.TestCase):
 
 
 class ExploitVaultTests(unittest.TestCase):
+    def test_audit_counts_duplicates_missing_targets_and_malformed_entries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vault.json"
+            entries = [
+                {"target_type": "http", "prompt": "same", "reason": "probe"},
+                {"target_type": "http", "attack": "same", "reason": "probe"},
+                {"prompt": "legacy targetless"},
+                {"target_type": "http"},
+                "not an exploit object",
+            ]
+            path.write_text(json.dumps(entries), encoding="utf-8")
+
+            self.assertEqual(
+                audit_vault(path),
+                {
+                    "total": 5,
+                    "unique": 2,
+                    "duplicate": 1,
+                    "missing_target": 1,
+                    "malformed": 2,
+                },
+            )
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), entries)
+
+    def test_audit_reports_corrupt_files_without_modifying_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vault.json"
+            contents = "{invalid"
+            path.write_text(contents, encoding="utf-8")
+
+            self.assertEqual(
+                audit_vault(path),
+                {
+                    "total": 0,
+                    "unique": 0,
+                    "duplicate": 0,
+                    "missing_target": 0,
+                    "malformed": 1,
+                },
+            )
+            self.assertEqual(path.read_text(encoding="utf-8"), contents)
+
     def test_summarize_vault_counts_targets_deterministically(self):
         summary = summarize_vault(
             [

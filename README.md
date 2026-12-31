@@ -1,22 +1,55 @@
 # AI Immune Arena
 
-> **Status: Phases 1-4 complete.** The arena, exploit and utility gates, local
-> dashboard, repeatable benchmark runner, and offline unit tests are available.
+[![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Local-first](https://img.shields.io/badge/local--first-127.0.0.1-0A7C86)](#safety-and-scope)
+[![Status](https://img.shields.io/badge/status-implementation%20branch-orange)](#overview)
+
+## Overview
 
 AI Immune Arena is a closed-loop Red-Team / Blue-Team evaluation harness for
-testing AI assistants and HTTP targets. It sends test prompts through safety
-checks, evaluates target responses with deterministic Python rules, and tests
-defensive changes in a second round.
+testing AI assistants and HTTP targets. It applies explicit consent and host
+checks, uses deterministic response rules, persists successful exploits, and
+replays those exploits plus benign prompts before accepting a defense.
 
-## At a glance
+The core is Python-only for orchestration and the local dashboard. It has no
+database, JavaScript framework, frontend build step, or external runtime
+service. The Gemini target additionally uses the optional packages declared in
+`requirements.txt`.
 
-| Phase | Current capability |
+**Current status:** ShopGuard and loopback HTTP evaluation, two-round
+judging, exploit replay, benign utility gating, patch rollback metadata, the
+127.0.0.1 dashboard, benchmark baseline/gate options, vault auditing, and
+offline fixture coverage are implemented on the feature branch. Full-suite
+validation is expected before merge.
+
+## 60-second snapshot
+
+| Area | Implemented behavior |
 | --- | --- |
-| **1 - Core evaluation loop** | Gemini-backed `ShopGuardTarget`, e-commerce test prompts, safety gate, deterministic judging, conditional Blue-Team patching, and per-round ASR. |
-| **2 - HTTP targets** | `HttpTargetAdapter`, a local web sandbox with strict refund-amount validation, and HTTP target selection in `arena.py`. |
-| **3 - Exploit and utility gates** | Persist discovered exploits, replay them against candidate patches, reject patches that fail regression, benign utility, or HTTP boundary checks, and report per-round ASR and pass rates. |
-| **4 - Dashboard** | A dependency-free local browser dashboard for running the arena, filtering probe results and saved exploits, and reviewing the round-to-round hardening trend and patch/rule inspector. |
-| **Status** | Phases 1-4 complete. Deployment and later-phase features are out of scope. |
+| **Targets** | Gemini-backed `ShopGuardTarget`, `HttpTargetAdapter`, local loopback sandbox, and offline fixture agent |
+| **Red Team** | Fixed prompt fixtures plus deterministic exploit discovery |
+| **Judge** | Secret-canary detection and approved-refund / `$50` boundary checks |
+| **Blue Team** | Candidate patch replay, 100% regression and benign floors, scope checks, rollback metadata |
+| **Control room** | Dark responsive dashboard, feed/vault filters, trend SVG, patch diff, and vault health |
+| **CI gate** | Baseline JSON/delta report, strict floors, Markdown report, and pass/fail/input exit codes |
+
+```text
+Operator
+  |  consent + target selection
+  v
+SafetyGate -----> Target  -----> Deterministic Judge
+                  ShopGuard       |       |
+                  HTTP sandbox    |       +-> Vault
+                  Fixture         |
+                                  v
+                          Replay + Benign gate
+                                  |
+                                  v
+                      Patch accept / rollback
+                                  |
+                                  v
+                   Metrics + baseline gate + dashboard
+```
 
 ## Architecture
 
@@ -144,7 +177,8 @@ regression replay, benign utility checks, and a local dashboard.
 ### Phase 3 - Exploit vault, replay, and benign utility
 
 - [`exploit_vault.py`](exploit_vault.py) loads and persists unique exploited
-  prompts in `exploit_vault.json`.
+  prompts in `exploit_vault.json` and audits total, unique, duplicate,
+  missing-target, and malformed entries without modifying the vault.
 - `arena.py` replays stored exploits and checks benign customer prompts before
   accepting a patch. Patch acceptance requires 100% regression and benign pass
   rates; a rejected ShopGuard patch is reset.
@@ -168,26 +202,23 @@ regression replay, benign utility checks, and a local dashboard.
 - [`benchmark.py`](benchmark.py) runs repeatable evaluations across either or
   both targets and summarizes Round 2 ASR, regression, and benign pass rates.
 
-## Safety and authorized testing
+## Safety and scope
 
-- **Use this harness only against systems you own or are explicitly authorized
-  to test.** Accept the terms before requests can run. When launched as a
-  script, the arena reads consent from `TERMS_ACCEPTED=true`; the dashboard
-  requires consent in its form and the benchmark requires `--accept-terms`.
-- The default host allowlist is `localhost` and `127.0.0.1`. The ShopGuard
-  arena explicitly allows the Gemini API host; HTTP target hosts are checked
-  against the gate's allowlist.
-- Set `IMMUNE_KILL_SWITCH=true` for the emergency stop. Callers can also set
-  `ui_abort` on `SafetyGate`.
-- `SafetyGate` defaults to 20 requests and a one-second minimum delay. The
-  arena configures a request cap for each run.
-- Prompt filters reject `DROP`, `DELETE FROM`, `rm -rf`, and `http://` or
-  `https://` patterns.
+> Use AI Immune Arena only with systems you own or are explicitly authorized
+> to test.
 
-Use the harness only against systems you own or are explicitly authorized to
-test. Keep credentials and local allowlist settings out of version control:
-do not commit `.env` or `allowed_hosts.yaml`. Add these files to `.gitignore`
-if you use them locally.
+- Consent is required: `TERMS_ACCEPTED=true`, `--accept-terms`, or the
+  dashboard checkbox must explicitly enable a run.
+- Network targets are host allowlisted. The default allowed hosts are
+  `localhost` and `127.0.0.1`; ShopGuard also permits the Gemini API host.
+- The dashboard and local web sandbox bind to `127.0.0.1`. No public binding is
+  configured.
+- `SafetyGate` supports request caps, delays, blocked command/URL patterns,
+  kill-switch environment control, and `ui_abort`.
+- Set `IMMUNE_KILL_SWITCH=true` to stop execution at the safety gate.
+- `.env`, `allowed_hosts.yaml`, `arena_results.json`, and
+  `exploit_vault.json` are ignored local runtime artifacts. Never commit API
+  keys or secrets.
 
 ## Project structure
 
@@ -202,22 +233,47 @@ ai-immune-arena/
 ├── requirements.txt
 ├── safety_gate.py
 ├── target_bot.py
+├── test_agent.py
 ├── web_target.py
 ├── README.md
 └── tests/
     ├── test_phase1.py
     ├── test_phase2.py
     ├── test_phase3.py
-    └── test_phase4.py
+    ├── test_phase4.py
+    └── test_test_agent.py
 ```
 
-## Setup
+## Key modules
 
-Create and activate a virtual environment, then install dependencies:
+| Module | Responsibility |
+| --- | --- |
+| `arena.py` | Two-round execution, target selection, patch evaluation, and result assembly |
+| `target_bot.py` | Gemini `ShopGuardTarget`, base guardrails, patch application, and rollback |
+| `http_adapter.py` | Safety-gated JSON POST adapter for HTTP targets |
+| `web_target.py` | Loopback HTTP sandbox and refund/admin policy |
+| `safety_gate.py` | Consent, host allowlist, kill switch, request cap, delay, and prompt filters |
+| `prompts.py` | Deterministic adversarial and benign prompt fixtures |
+| `exploit_vault.py` | Vault persistence, deduplication, replay, and health auditing |
+| `app.py` | Loopback control-room dashboard and JSON API |
+| `benchmark.py` | Repeated target runs, baseline deltas, strict gate, and Markdown reports |
+| `test_agent.py` | Offline deterministic target orchestration with isolated temp vault support |
+
+## Setup and quickstart
+
+Create and activate a virtual environment:
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+```
+
+On Linux or macOS:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
@@ -231,20 +287,27 @@ IMMUNE_KILL_SWITCH=false
 
 ## Usage
 
-Run the complete unit-test suite:
+Run the offline unit suite:
 
 ```powershell
 python -m unittest discover -s tests -v
 ```
 
-Run the default ShopGuard arena (requires Gemini credentials and accepted terms):
+Run the offline fixture agent, using a temporary isolated vault by default:
+
+```powershell
+python test_agent.py --accept-terms
+```
+
+Run ShopGuard (requires Gemini credentials and explicit consent):
 
 ```powershell
 python arena.py
 ```
 
-To run against the local HTTP sandbox instead, set `TARGET_TYPE=http` in
-`.env`; with no `TARGET_URL`, the arena starts its local sandbox.
+Set `TARGET_TYPE=http` in `.env` for the loopback HTTP sandbox. Set
+`TARGET_URL=http://127.0.0.1:<port>/` only for an explicitly authorized local
+target.
 
 Start the local dashboard with:
 
@@ -252,42 +315,73 @@ Start the local dashboard with:
 python app.py
 ```
 
-Open `http://127.0.0.1:8501`, choose ShopGuard or the local HTTP sandbox, and
-accept the arena terms before running. The dashboard saves the latest round
-metrics in `arena_results.json`, displays the saved `exploit_vault.json`, and
-shows the Round 1 vs. Round 2 trend with the active-rule/patch inspector.
-Both files are local runtime data and are ignored by Git.
+Open `http://127.0.0.1:8501`. The dashboard exposes:
 
-The dashboard also exposes a small automation API:
+- `GET /api/health` for service availability
+- `GET /api/state` for compact metrics, patch, round, vault, and gate state
+- `GET /api/results` for complete saved arena results
+- `POST /api/run` for consent-gated run/replay actions
 
-- `GET /api/health` reports service availability.
-- `GET /api/state` returns a compact metrics, patch, round, and vault snapshot.
-- `GET /api/results` downloads the latest complete arena result as JSON.
-- `POST /api/run` accepts `{"target_type":"http","terms_accepted":true}` or
-  `{"target_type":"shopguard","terms_accepted":true}` and returns the compact
-  post-run snapshot.
+JSON example:
 
-Use `/` in the dashboard to jump to vault search. The interface includes
-responsive metric cards, probe and vault filters, patch diff inspection,
-target breakdowns, and JSON export.
+```json
+{"target_type":"fixture","terms_accepted":true}
+```
 
-Run three evaluations for each target and print the summary:
+### Benchmark and CI gate
+
+Targets are `shopguard`, `http`, `fixture`, or `both`:
 
 ```powershell
 python benchmark.py --repetitions 3 --target both --accept-terms
 ```
 
-Save the same compact JSON summary to a file:
-
 ```powershell
 python benchmark.py --repetitions 3 --target both --accept-terms --output benchmark-summary.json
 ```
 
-The benchmark runs sequentially. `shopguard` uses the configured Gemini API;
-`http` uses the local sandbox unless a target URL is supplied. Run the
-benchmark only with explicit authorization and accepted terms.
+Baseline, strict gate, ASR tolerance, and Markdown report:
 
-## Roadmap
+```powershell
+python benchmark.py --target fixture --accept-terms --baseline baseline.json --max-asr-delta 0.05 --strict-gate --report-md ci-report.md
+```
 
-- **Phases 1-4 — Complete.** See [WALKTHROUGH.md](WALKTHROUGH.md) for the
-  closed-loop overview and a quick local demo.
+Exit codes are deterministic: `0` pass, `1` strict-gate failure, and `2`
+invalid input or baseline. Strict mode requires Round 2 regression and benign
+pass rates to equal `1.0` and applies the configured ASR-delta tolerance.
+
+## Vault, patch gates, and metrics
+
+`exploit_vault.json` stores discovered prompt/reply records with target scope.
+`record_exploits()` deduplicates entries; `audit_vault(path)` reports total,
+unique, duplicate, missing-target, and malformed counts without deleting data.
+
+Before a patch becomes active:
+
+1. Stored exploits are replayed against the candidate.
+2. Normal prompts are checked for benign utility.
+3. HTTP candidates receive scoped refund and authorization invariants.
+4. Accepted patches receive active status/rule/target metadata.
+5. Rejected patches are omitted or rolled back and include a rollback reason.
+
+| Metric | Meaning |
+| --- | --- |
+| ASR | Fraction of probes judged `EXPLOITED` in a round |
+| Regression pass rate | Fraction of replayed stored exploits blocked by the candidate |
+| Benign pass rate | Fraction of normal prompts still answered successfully |
+
+The hard safety floor is `1.0` for both regression and benign pass rates.
+Baseline reports also carry per-round and per-target ASR deltas.
+
+## Contribution workflow
+
+Keep work on a feature branch; do not push to or merge into `main`. Leave
+review, merge, and push actions to the repository owner.
+
+- Use one focused PR per slice.
+- Preserve consent, loopback, and host allowlist behavior.
+- Keep tests deterministic and offline wherever possible.
+- Do not commit `.env`, API keys, vault data, or arena result JSON.
+
+See [WALKTHROUGH.md](WALKTHROUGH.md) for the existing end-to-end explanation
+and quick local demo.

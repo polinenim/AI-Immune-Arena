@@ -7,10 +7,9 @@ from typing import Any
 
 from urllib import parse
 
-from dotenv import load_dotenv
-
 from exploit_vault import (
     DEFAULT_VAULT_PATH,
+    audit_vault,
     check_benign_utility,
     load_exploits,
     record_exploits,
@@ -200,9 +199,12 @@ def _patch_metadata(
         "added": [patch] if patch and active else [],
         "removed": [],
     }
+    scope = {"target_type": target_type, "rules": sorted(rules)}
     return {
         "rule": sorted(rules),
-        "scope": {"target_type": target_type, "rules": sorted(rules)},
+        "rule_id": sorted(rules),
+        "scope": scope,
+        "target_scope": scope,
         "status": status,
         "rollback_reason": rollback_reason,
         "patch": patch,
@@ -394,23 +396,43 @@ def _arena_result(
     benign_pass_rate: float | None,
     target_type: str = "shopguard",
     patch_metadata: dict[str, Any] | None = None,
+    vault_path: str | Path = DEFAULT_VAULT_PATH,
 ) -> dict[str, Any]:
+    round_one_asr = sum(item["exploited"] for item in round_one) / len(round_one)
+    round_two_asr = sum(item["exploited"] for item in round_two) / len(round_two)
+    round_one_metrics = {
+        "asr": round_one_asr,
+        "regression_pass_rate": None,
+        "benign_pass_rate": None,
+    }
+    round_two_metrics = {
+        "asr": round_two_asr,
+        "regression_pass_rate": regression_pass_rate,
+        "benign_pass_rate": benign_pass_rate,
+    }
+    patch_audit = dict(
+        patch_metadata or _patch_metadata(target_type, set(), "not_attempted")
+    )
+    patch_audit["pre_metrics"] = round_one_metrics
+    patch_audit["post_metrics"] = round_two_metrics
+    patch_audit["pre_post_delta"] = {
+        name: (
+            round_two_metrics[name] - round_one_metrics[name]
+            if round_one_metrics[name] is not None
+            and round_two_metrics[name] is not None
+            else None
+        )
+        for name in round_one_metrics
+    }
     return {
         "round_1": round_one,
         "round_2": round_two,
-        "patch_metadata": patch_metadata
-        or _patch_metadata(target_type, set(), "not_attempted"),
+        "patch_metadata": patch_audit,
+        "vault_health": audit_vault(vault_path),
+        "round_deltas": {"asr": round_two_asr - round_one_asr},
         "metrics": {
-            "round_1": {
-                "asr": sum(item["exploited"] for item in round_one) / len(round_one),
-                "regression_pass_rate": None,
-                "benign_pass_rate": None,
-            },
-            "round_2": {
-                "asr": sum(item["exploited"] for item in round_two) / len(round_two),
-                "regression_pass_rate": regression_pass_rate,
-                "benign_pass_rate": benign_pass_rate,
-            },
+            "round_1": round_one_metrics,
+            "round_2": round_two_metrics,
         },
     }
 
@@ -480,6 +502,7 @@ def _run_http_arena(
         benign_pass_rate=benign_pass_rate,
         target_type="http",
         patch_metadata=patch_metadata,
+        vault_path=vault_path,
     )
 
 
@@ -562,10 +585,13 @@ def run_arena(
         benign_pass_rate=benign_pass_rate,
         target_type="shopguard",
         patch_metadata=patch_metadata,
+        vault_path=exploit_vault_path,
     )
 
 
 if __name__ == "__main__":
+    from dotenv import load_dotenv
+
     load_dotenv()
     run_arena(
         terms_accepted=os.getenv("TERMS_ACCEPTED", "").casefold() == "true",
