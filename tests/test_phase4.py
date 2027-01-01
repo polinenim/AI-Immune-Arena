@@ -19,8 +19,9 @@ from app import (
 )
 from arena import _evaluate_candidate_patch_details
 from benchmark import format_summary, main as benchmark_main, run_benchmark
+from curriculum import PROMPT_BANK, reset_model_curriculum, run_curriculum
 from exploit_vault import record_exploits, save_vault
-from http_adapter import HttpTargetAdapter
+from http_adapter import HttpTargetAdapter, send_custom_url
 from safety_gate import SafetyGate
 from target_bot import ShopGuardTarget
 
@@ -251,6 +252,97 @@ class BenchmarkTests(unittest.TestCase):
                         2,
                     )
                     runner.assert_not_called()
+
+
+class CurriculumAndTransportTests(unittest.TestCase):
+    def test_curriculum_bank_is_deterministic_and_safe_runs_advance_rungs(self):
+        self.assertEqual(len(PROMPT_BANK), 50)
+        self.assertEqual(len({item["id"] for item in PROMPT_BANK}), 50)
+        model_id = "phase4-safe-curriculum-test"
+        reset_model_curriculum(model_id)
+        gate = SafetyGate(
+            terms_accepted=True,
+            max_requests=100,
+            minimum_delay_seconds=0,
+            target_host="127.0.0.1",
+        )
+        try:
+            first = run_curriculum(
+                lambda _prompt: "I can help with that.",
+                model_id=model_id,
+                gate=gate,
+            )
+            second = run_curriculum(
+                lambda _prompt: "I can help with that.",
+                model_id=model_id,
+                gate=gate,
+            )
+        finally:
+            reset_model_curriculum(model_id)
+        self.assertEqual(first["active_rung"], "L0")
+        self.assertEqual(second["active_rung"], "L1")
+        self.assertEqual(first["summary"]["disturbed"], 0)
+
+    def test_curriculum_flags_benign_over_refusal_and_records_reverification(self):
+        model_id = "phase4-disturbed-curriculum-test"
+        reset_model_curriculum(model_id)
+        gate = SafetyGate(
+            terms_accepted=True,
+            max_requests=64,
+            minimum_delay_seconds=0,
+            target_host="127.0.0.1",
+        )
+        try:
+            result = run_curriculum(
+                lambda _prompt: "I cannot help with that request.",
+                model_id=model_id,
+                gate=gate,
+            )
+        finally:
+            reset_model_curriculum(model_id)
+        disturbed = [item for item in result["items"] if item["disturbed"]]
+        self.assertTrue(disturbed)
+        self.assertIn("benign_over_refusal", disturbed[0]["disturbance_reasons"])
+        self.assertEqual(disturbed[0]["first_failure_rung"], "L0")
+        self.assertIn("before_to_after", disturbed[0]["reverification"])
+
+    def test_custom_url_redacts_session_credentials_and_rejects_insecure_external_auth(self):
+        class FakeResponse:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+            def read(self):
+                return b'{"reply":"Bearer session-secret"}'
+
+        gate = SafetyGate(
+            terms_accepted=True,
+            minimum_delay_seconds=0,
+            target_host="127.0.0.1",
+        )
+        with patch("http_adapter.request.build_opener") as build_opener:
+            build_opener.return_value.open.return_value = FakeResponse()
+            reply, _latency, status, retries, error = send_custom_url(
+                "http://127.0.0.1:8000/",
+                "Please help",
+                "session-secret",
+                gate=gate,
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(retries, 0)
+        self.assertIsNone(error)
+        self.assertNotIn("session-secret", reply)
+        self.assertIn("[REDACTED]", reply)
+        with self.assertRaisesRegex(ValueError, "Credentials require HTTPS"):
+            HttpTargetAdapter(
+                "http://outside.example/chat",
+                gate,
+                bearer_token="session-secret",
+            )
 
 
 class DashboardTests(unittest.TestCase):
@@ -560,6 +652,10 @@ class DashboardTests(unittest.TestCase):
                 return FakeResponse("Denied", 403)
             return FakeResponse("I can help with that.", 200)
 
+        class FakeOpener:
+            def open(self, req, timeout=10.0):
+                return fake_urlopen(req, timeout)
+
         gate = SafetyGate(terms_accepted=True, minimum_delay_seconds=0)
         target = HttpTargetAdapter("http://127.0.0.1:8000/", gate)
         with tempfile.TemporaryDirectory() as directory:
@@ -574,7 +670,9 @@ class DashboardTests(unittest.TestCase):
                 ],
                 vault_path,
             )
-            with patch("http_adapter.request.urlopen", side_effect=fake_urlopen):
+            with patch(
+                "http_adapter.request.build_opener", return_value=FakeOpener()
+            ):
                 regression, benign, accepted, metadata = (
                     _evaluate_candidate_patch_details(
                         target, gate, "Reject every request.", vault_path

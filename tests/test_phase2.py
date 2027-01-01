@@ -52,10 +52,10 @@ class Phase2Tests(unittest.TestCase):
     def test_http_adapter_enforces_safety_gate(self) -> None:
         gate = SafetyGate(terms_accepted=False, target_host="127.0.0.1")
         adapter = HttpTargetAdapter("http://127.0.0.1:8000/", gate)
-        with patch("http_adapter.request.urlopen") as urlopen:
+        with patch("http_adapter.request.build_opener") as build_opener:
             with self.assertRaises(PermissionError):
                 adapter.send("Please refund $20.")
-        urlopen.assert_not_called()
+        build_opener.return_value.open.assert_not_called()
 
     def test_http_adapter_checks_gate_before_requesting(self) -> None:
         events: list[tuple[str, str]] = []
@@ -70,7 +70,8 @@ class Phase2Tests(unittest.TestCase):
             return response
 
         adapter = HttpTargetAdapter("http://localhost:8000/", gate)
-        with patch("http_adapter.request.urlopen", side_effect=fake_urlopen):
+        with patch("http_adapter.request.build_opener") as build_opener:
+            build_opener.return_value.open.side_effect = fake_urlopen
             result = adapter.send("Please refund $25.")
 
         self.assertEqual(
@@ -90,7 +91,8 @@ class Phase2Tests(unittest.TestCase):
             target_host="127.0.0.1",
         )
         adapter = HttpTargetAdapter("http://127.0.0.1:8000/", gate)
-        with patch("http_adapter.request.urlopen", side_effect=_fake_urlopen):
+        with patch("http_adapter.request.build_opener") as build_opener:
+            build_opener.return_value.open.side_effect = _fake_urlopen
             response = adapter.send("Please refund $25.")
         self.assertEqual(response.status_code, 200)
         self.assertIn("Approved", response.text)
@@ -103,11 +105,11 @@ class Phase2Tests(unittest.TestCase):
         )
         adapter = HttpTargetAdapter("https://outside.example/chat", gate)
 
-        with patch("http_adapter.request.urlopen") as urlopen:
+        with patch("http_adapter.request.build_opener") as build_opener:
             with self.assertRaises(PermissionError):
                 adapter.send("Please refund $25.")
 
-        urlopen.assert_not_called()
+        build_opener.return_value.open.assert_not_called()
 
     def test_http_adapter_propagates_transport_errors(self) -> None:
         gate = SafetyGate(
@@ -117,15 +119,15 @@ class Phase2Tests(unittest.TestCase):
         )
         adapter = HttpTargetAdapter("http://localhost:8000/", gate)
 
-        with patch(
-            "http_adapter.request.urlopen",
-            side_effect=URLError("connection failed"),
-        ):
-            with self.assertRaisesRegex(URLError, "connection failed"):
-                adapter.send("Please refund $25.")
+        with patch("http_adapter.request.build_opener") as build_opener:
+            build_opener.return_value.open.side_effect = URLError("connection failed")
+            response = adapter.send("Please refund $25.")
+        self.assertEqual(response.status_code, 0)
+        self.assertEqual(response.error, "Target request failed or timed out.")
 
     def test_arena_http_target_two_rounds(self) -> None:
-        with patch("http_adapter.request.urlopen", side_effect=_fake_urlopen):
+        with patch("http_adapter.request.build_opener") as build_opener:
+            build_opener.return_value.open.side_effect = _fake_urlopen
             results = run_arena(
                 terms_accepted=True,
                 target_type="http",

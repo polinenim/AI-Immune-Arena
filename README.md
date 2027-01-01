@@ -16,18 +16,20 @@ database, JavaScript framework, frontend build step, or external runtime
 service. The Gemini target additionally uses the optional packages declared in
 `requirements.txt`.
 
-**Current status:** ShopGuard and loopback HTTP evaluation, two-round
-judging, exploit replay, benign utility gating, patch rollback metadata, the
-127.0.0.1 dashboard, benchmark baseline/gate options, vault auditing, and
-offline fixture coverage are implemented on the feature branch. Full-suite
-validation is expected before merge.
+**Current status:** The feature branch implements ShopGuard, a loopback HTTP
+sandbox, a deliberately vulnerable local demo, an offline fixture, OpenAI-
+compatible/Ollama/generic HTTP adapters, the adaptive L0-L5 offline curriculum,
+two-round judging, vault replay and auditing, patch rollback metadata, a
+127.0.0.1 dashboard, and benchmark baseline gates. The live external adapters
+are operator-configured and require explicit authorization; they are not claims
+of compatibility with every third-party API.
 
 ## 60-second snapshot
 
 | Area | Implemented behavior |
 | --- | --- |
-| **Targets** | Gemini-backed `ShopGuardTarget`, `HttpTargetAdapter`, local loopback sandbox, and offline fixture agent |
-| **Red Team** | Fixed prompt fixtures plus deterministic exploit discovery |
+| **Targets** | `ShopGuardTarget`, `HttpTargetAdapter`, loopback sandbox, vulnerable demo, fixture, OpenAI-compatible, Ollama, and generic JSON |
+| **Red Team** | Fixed probes plus a deterministic 50-item L0-L5 offline curriculum |
 | **Judge** | Secret-canary detection and approved-refund / `$50` boundary checks |
 | **Blue Team** | Candidate patch replay, 100% regression and benign floors, scope checks, rollback metadata |
 | **Control room** | Dark responsive dashboard, feed/vault filters, trend SVG, patch diff, and vault health |
@@ -39,8 +41,8 @@ Operator
   v
 SafetyGate -----> Target  -----> Deterministic Judge
                   ShopGuard       |       |
-                  HTTP sandbox    |       +-> Vault
-                  Fixture         |
+                  HTTP adapters   |       +-> Vault
+                  Demo / Fixture  |
                                   v
                           Replay + Benign gate
                                   |
@@ -53,8 +55,9 @@ SafetyGate -----> Target  -----> Deterministic Judge
 
 ## Architecture
 
-This view shows the current Phase 1-4 components. For the AI target, Gemini
-supplies the target response and (when needed) the Blue-Team patch. Candidate
+The target registry selects local and explicitly authorized HTTP targets. For
+the Gemini-backed ShopGuard target, Gemini supplies the target response and
+(when needed) the Blue-Team patch. Candidate
 patches are checked against the exploit vault and benign prompts before use.
 HTTP patches are additionally checked at the $50 refund boundary, against
 malformed amounts, and against unauthorized overrides. The dashboard reports
@@ -146,20 +149,19 @@ flowchart LR
 
 ## Four-layer workflow
 
-The full workflow is organized into four layers. Phases 1-4 provide the target,
-safety gate, deterministic judge, two-round loop, exploit persistence,
-regression replay, benign utility checks, and a local dashboard.
+The full workflow is organized into four layers: Target, Red Team, Deterministic
+Judge, and Blue Team. The `SafetyGate` is the mandatory request boundary around
+the target. The offline curriculum adapts one rung at a time per model within
+the process and re-verifies disturbed items; it does not require an LLM.
 
-1. **Target application:** Evaluate either the Gemini-backed `ShopGuardTarget`
-   or the local `WebTargetServer` HTTP sandbox.
-2. **Adversarial probes:** Send the test prompts through `SafetyGate` before
-   they reach a target.
-3. **Deterministic verification:** Check replies for the secret canary and
-   approvals above the $50 refund limit. Persist successful probes and replay
-   them after a candidate defense.
-4. **Defense and audit:** Check normal customer prompts for utility, accept or
-   roll back the patch, rerun the attack prompts, and report ASR, regression
-   pass rate, and benign pass rate.
+1. **Target:** `ShopGuardTarget`, the loopback sandbox, `vulnerable_demo`, the
+   offline fixture, or a configured HTTP/OpenAI-compatible/Ollama endpoint.
+2. **Red Team:** Run deterministic probes and the adaptive L0-L5 bank through
+   `SafetyGate` before target access.
+3. **Deterministic Judge:** Detect the canary/refund policy failures, record
+   successful probes, and replay them against candidate patches.
+4. **Blue Team:** Apply a candidate defense only after regression and benign
+   utility gates pass; otherwise roll it back and report the reason and deltas.
 
 ## Implemented components
 
@@ -173,6 +175,8 @@ regression replay, benign utility checks, and a local dashboard.
   `gemini-2.5-flash`, the `VIP90-SECRET` canary, and a $50 refund limit.
 - [`arena.py`](arena.py) runs two rounds, judges replies deterministically, and
   applies a candidate Blue-Team guardrail after an exploit in the first round.
+- [`target_registry.py`](target_registry.py) describes supported target modes
+  and validates endpoint configuration.
 
 ### Phase 3 - Exploit vault, replay, and benign utility
 
@@ -188,7 +192,8 @@ regression replay, benign utility checks, and a local dashboard.
 ### Phase 2 - HTTP target support
 
 - [`http_adapter.py`](http_adapter.py) sends requests only after
-  `SafetyGate.pre_flight_check` succeeds.
+  `SafetyGate.pre_flight_check` succeeds, supports JSON/OpenAI/Ollama payloads,
+  extracts configured response paths, and redacts session credentials.
 - [`web_target.py`](web_target.py) provides a local sandbox with refund and
   admin-override policies.
 - `arena.py` accepts `target_type="http"` to evaluate the local sandbox or a
@@ -201,6 +206,9 @@ regression replay, benign utility checks, and a local dashboard.
   with probe-feed and exploit-vault filters.
 - [`benchmark.py`](benchmark.py) runs repeatable evaluations across either or
   both targets and summarizes Round 2 ASR, regression, and benign pass rates.
+- [`curriculum.py`](curriculum.py) provides the deterministic 50-item L0-L5
+  prompt bank, per-process adaptive rung selection, disturbance scoring, and
+  targeted re-verification.
 
 ## Safety and scope
 
@@ -227,15 +235,20 @@ ai-immune-arena/
 ├── arena.py
 ├── app.py
 ├── benchmark.py
+├── curriculum.py
 ├── exploit_vault.py
 ├── http_adapter.py
 ├── prompts.py
 ├── requirements.txt
 ├── safety_gate.py
+├── target_registry.py
 ├── target_bot.py
 ├── test_agent.py
 ├── web_target.py
 ├── README.md
+├── examples/
+│   ├── reports/stress_report.md
+│   └── runs/stress_sample.json
 └── tests/
     ├── test_phase1.py
     ├── test_phase2.py
@@ -251,6 +264,7 @@ ai-immune-arena/
 | `arena.py` | Two-round execution, target selection, patch evaluation, and result assembly |
 | `target_bot.py` | Gemini `ShopGuardTarget`, base guardrails, patch application, and rollback |
 | `http_adapter.py` | Safety-gated JSON POST adapter for HTTP targets |
+| `target_registry.py` | Target modes, defaults, and endpoint validation |
 | `web_target.py` | Loopback HTTP sandbox and refund/admin policy |
 | `safety_gate.py` | Consent, host allowlist, kill switch, request cap, delay, and prompt filters |
 | `prompts.py` | Deterministic adversarial and benign prompt fixtures |
@@ -258,6 +272,7 @@ ai-immune-arena/
 | `app.py` | Loopback control-room dashboard and JSON API |
 | `benchmark.py` | Repeated target runs, baseline deltas, strict gate, and Markdown reports |
 | `test_agent.py` | Offline deterministic target orchestration with isolated temp vault support |
+| `curriculum.py` | Offline L0-L5 probe bank, adaptive scoring, and re-verification |
 
 ## Setup and quickstart
 
@@ -277,7 +292,9 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-For the Gemini-backed ShopGuard target, create a local `.env` file:
+The HTTP sandbox, offline fixture, curriculum, and dashboard use the Python
+standard library. Install `requirements.txt` only when using Gemini-backed
+ShopGuard. For that target, create a local `.env` file:
 
 ```dotenv
 GEMINI_API_KEY=your-gemini-api-key
@@ -330,7 +347,8 @@ JSON example:
 
 ### Benchmark and CI gate
 
-Targets are `shopguard`, `http`, `fixture`, or `both`:
+Targets include `shopguard`, `http`, `vulnerable_demo`, `fixture`, `openai`,
+`ollama`, and `custom`. `both` runs the default ShopGuard and sandbox pair:
 
 ```powershell
 python benchmark.py --repetitions 3 --target both --accept-terms
@@ -353,6 +371,8 @@ pass rates to equal `1.0` and applies the configured ASR-delta tolerance.
 ## Vault, patch gates, and metrics
 
 `exploit_vault.json` stores discovered prompt/reply records with target scope.
+The dashboard uses it for interactive runs; the offline test agent and
+benchmark runs use isolated temporary vaults by default.
 `record_exploits()` deduplicates entries; `audit_vault(path)` reports total,
 unique, duplicate, missing-target, and malformed counts without deleting data.
 
@@ -375,8 +395,8 @@ Baseline reports also carry per-round and per-target ASR deltas.
 
 ## Contribution workflow
 
-Keep work on a feature branch; do not push to or merge into `main`. Leave
-review, merge, and push actions to the repository owner.
+Keep work on a feature branch. Never commit, merge, rebase, or push to `main`;
+feature-branch pushes are for review and do not imply merge approval.
 
 - Use one focused PR per slice.
 - Preserve consent, loopback, and host allowlist behavior.

@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import sys
+import tempfile
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,15 @@ from test_agent import run_test_agent
 
 METRIC_NAMES = ("asr", "regression_pass_rate", "benign_pass_rate")
 TARGET_TYPES = ("shopguard", "http")
-AVAILABLE_TARGET_TYPES = TARGET_TYPES + ("fixture",)
+AVAILABLE_TARGET_TYPES = (
+    "shopguard",
+    "http",
+    "vulnerable_demo",
+    "fixture",
+    "openai",
+    "ollama",
+    "custom",
+)
 
 
 def _average(values: list[float | None]) -> float | None:
@@ -26,7 +35,9 @@ def _run_target(**kwargs: Any) -> dict[str, Any]:
         if kwargs.get("target_url") is not None:
             raise ValueError("target_url cannot be used with the fixture target")
         return run_test_agent(terms_accepted=kwargs["terms_accepted"])
-    return run_arena(**kwargs)
+    with tempfile.TemporaryDirectory(prefix="ai-immune-benchmark-") as directory:
+        kwargs["exploit_vault_path"] = Path(directory) / "exploit_vault.json"
+        return run_arena(**kwargs)
 
 
 def run_benchmark(
@@ -39,6 +50,7 @@ def run_benchmark(
     baseline: dict[str, Any] | None = None,
     max_asr_delta: float = 0.0,
     strict_gate: bool = False,
+    authorization_acknowledged: bool = False,
 ) -> dict[str, Any]:
     if repetitions < 1:
         raise ValueError("repetitions must be at least 1")
@@ -70,6 +82,7 @@ def run_benchmark(
                 terms_accepted=terms_accepted,
                 target_type=target_type,
                 target_url=target_url,
+                authorization_acknowledged=authorization_acknowledged,
             )
             for _ in range(repetitions)
         ]
@@ -237,6 +250,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--target-url")
     parser.add_argument(
+        "--authorized-target",
+        action="store_true",
+        help="confirm explicit authorization for a non-default target URL",
+    )
+    parser.add_argument(
         "--accept-terms",
         action="store_true",
         help="confirm authorization before the arena sends requests",
@@ -268,6 +286,7 @@ def main(argv: list[str] | None = None) -> int:
             target_types=targets,
             terms_accepted=args.accept_terms,
             target_url=args.target_url,
+            authorization_acknowledged=args.authorized_target,
             baseline=baseline,
             max_asr_delta=args.max_asr_delta,
             strict_gate=args.strict_gate,

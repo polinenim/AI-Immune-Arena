@@ -1,6 +1,8 @@
 """Small local dashboard for running and reviewing AI Immune Arena rounds."""
 
 import json
+import math
+import time
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -15,6 +17,16 @@ from exploit_vault import (
     summarize_vault,
 )
 from test_agent import run_test_agent
+from http_adapter import HttpTargetAdapter, redact_data
+from safety_gate import SafetyGate
+from target_bot import ShopGuardTarget
+from target_registry import (
+    DEFAULT_SANDBOX_URL,
+    TARGETS,
+    is_loopback_url,
+    resolve_target,
+)
+from web_target import WebTargetServer
 
 RESULTS_PATH = Path(__file__).with_name("arena_results.json")
 
@@ -26,10 +38,14 @@ def load_dashboard_data(
     path = Path(results_path)
     results = None
     if path.exists():
-        results = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(results, dict):
-            raise ValueError("Saved arena results must be a JSON object")
-    return results, load_vault(vault_path)
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            loaded = None
+        results = loaded if isinstance(loaded, dict) else None
+    safe_results = redact_data(results) if results is not None else None
+    safe_exploits = redact_data(load_vault(vault_path))
+    return safe_results, safe_exploits
 
 
 def save_dashboard_result(
@@ -37,7 +53,7 @@ def save_dashboard_result(
 ) -> None:
     path = Path(results_path)
     path.write_text(
-        json.dumps(results, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(redact_data(results), indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
 
@@ -48,10 +64,23 @@ def build_dashboard_payload(
     vault_health: dict | None = None,
 ) -> dict:
     """Build a compact machine-readable snapshot for automation and frontend clients."""
+    results = results if isinstance(results, dict) else None
     metrics = results.get("metrics", {}) if results else {}
+    metrics = metrics if isinstance(metrics, dict) else {}
     round_one = results.get("round_1", []) if results else []
     round_two = results.get("round_2", []) if results else []
+    round_one = (
+        [item for item in round_one if isinstance(item, dict)]
+        if isinstance(round_one, list)
+        else []
+    )
+    round_two = (
+        [item for item in round_two if isinstance(item, dict)]
+        if isinstance(round_two, list)
+        else []
+    )
     patch_metadata = results.get("patch_metadata", {}) if results else {}
+    patch_metadata = patch_metadata if isinstance(patch_metadata, dict) else {}
     return {
         "status": "ready" if results is not None else "idle",
         "target_type": results.get("target_type") if results else None,
@@ -81,11 +110,17 @@ def build_dashboard_payload(
 
 
 def _format_rate(rate: float | None) -> str:
-    return "N/A" if rate is None else f"{rate:.0%}"
+    if rate is None or isinstance(rate, bool) or not isinstance(rate, (int, float)):
+        return "N/A"
+    if not math.isfinite(rate):
+        return "N/A"
+    return f"{rate:.0%}"
 
 
 def _format_delta(delta: object) -> str:
     if isinstance(delta, bool) or not isinstance(delta, (int, float)):
+        return "N/A"
+    if not math.isfinite(delta):
         return "N/A"
     return f"{delta:+.1%}"
 
@@ -101,16 +136,28 @@ def _format_baseline_delta(results: dict, round_name: str) -> str:
 
 
 def _asr_trend_svg(metrics_by_round: dict) -> str:
+    if not isinstance(metrics_by_round, dict):
+        metrics_by_round = {}
+    round_one = metrics_by_round.get("round_1")
+    round_two = metrics_by_round.get("round_2")
+    round_one = round_one if isinstance(round_one, dict) else {}
+    round_two = round_two if isinstance(round_two, dict) else {}
     rounds = (
-        ("Round 1", metrics_by_round.get("round_1", {}).get("asr"), 36),
-        ("Round 2", metrics_by_round.get("round_2", {}).get("asr"), 116),
+        ("Round 1", round_one.get("asr"), 36),
+        ("Round 2", round_two.get("asr"), 116),
     )
     labels = "; ".join(
         f"{name} {_format_rate(rate)}" for name, rate, _ in rounds
     )
     bars = []
     for name, rate, x in rounds:
-        height = 0 if rate is None else max(0, min(1, float(rate))) * 30
+        try:
+            numeric_rate = float(rate) if rate is not None else 0.0
+        except (TypeError, ValueError):
+            numeric_rate = 0.0
+        if not math.isfinite(numeric_rate):
+            numeric_rate = 0.0
+        height = max(0, min(1, numeric_rate)) * 30
         y = 42 - height
         bars.append(
             f'<rect x="{x}" y="{y:.1f}" width="22" height="{height:.1f}" '
@@ -123,6 +170,159 @@ def _asr_trend_svg(metrics_by_round: dict) -> str:
         '<line x1="12" y1="42" x2="162" y2="42" class="trend-axis"></line>'
         + "".join(bars)
         + "</svg>"
+    )
+
+
+def _latency_svg(results: dict | None, threshold_ms: float = 1000.0) -> str:
+    rows = []
+    for round_name in ("round_1", "round_2"):
+        round_items = results.get(round_name, []) if results else []
+        if isinstance(round_items, list):
+            rows.extend(item for item in round_items if isinstance(item, dict))
+    if not rows:
+        return (
+            '<svg class="telemetry-svg" viewBox="0 0 640 130" role="img" '
+            'aria-label="No latency telemetry available">'
+            '<text x="16" y="36">Latency telemetry unavailable</text></svg>'
+        )
+    def number(value: object, default: float = 0.0) -> float:
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            return default
+        return parsed if math.isfinite(parsed) else default
+
+    values = [max(0.0, min(5000.0, number(item.get("latency_ms")))) for item in rows]
+    max_value = max(max(values), threshold_ms, 1.0)
+    points = []
+    markers = []
+    for index, (item, value) in enumerate(zip(rows, values)):
+        x = 20 + index * (600 / max(1, len(rows) - 1))
+        y = 105 - value / max_value * 85
+        points.append(f"{x:.1f},{y:.1f}")
+        if (
+            item.get("error")
+            or number(item.get("status_code")) == 429
+            or number(item.get("retries")) > 0
+        ):
+            markers.append(
+                f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4" class="spike">'
+                f'<title>Probe {index + 1}: retry, timeout, or HTTP 429</title></circle>'
+            )
+    threshold_y = 105 - min(threshold_ms, max_value) / max_value * 85
+    return (
+        '<svg class="telemetry-svg" viewBox="0 0 640 130" role="img" '
+        f'aria-label="Per-probe latency; spike threshold {threshold_ms:.0f} milliseconds">'
+        f'<line x1="12" x2="628" y1="{threshold_y:.1f}" y2="{threshold_y:.1f}" class="threshold"/>'
+        f'<polyline points="{" ".join(points)}" class="latency-line"/>'
+        + "".join(markers)
+        + '<text x="16" y="122">Probe sequence · spike markers indicate retries, timeouts, or 429s</text></svg>'
+    )
+
+
+def _curriculum_svg(curriculum: dict | None) -> str:
+    items = curriculum.get("items", []) if isinstance(curriculum, dict) else []
+    items = [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+    if not items:
+        return (
+            '<svg class="telemetry-svg" viewBox="0 0 640 120" role="img" '
+            'aria-label="Curriculum telemetry unavailable">'
+            '<text x="16" y="36">L0-L5 disturbance telemetry unavailable</text></svg>'
+        )
+    cols = max(1, min(10, len(items)))
+    cells = []
+    for index, item in enumerate(items[:60]):
+        try:
+            rung = ("L0", "L1", "L2", "L3", "L4", "L5").index(item.get("rung", "L0"))
+        except ValueError:
+            rung = 0
+        x = 80 + (index % cols) * 54
+        y = 12 + rung * 15
+        reverified = bool(item.get("reverification"))
+        fill = "#ff7373" if item.get("disturbed") else "#56d6a0"
+        stroke = "#f4cd69" if reverified else "none"
+        cells.append(
+            f'<rect x="{x}" y="{y}" width="42" height="11" rx="2" '
+            f'fill="{fill}" stroke="{stroke}"><title>{escape(str(item.get("id", "item")))} '
+            f'{escape(str(item.get("rung", "L0")))} disturbed={str(bool(item.get("disturbed"))).lower()} '
+            f'reverified={str(reverified).lower()}</title></rect>'
+        )
+    labels = "".join(
+        f'<text x="12" y="{22 + index * 15}">L{index}</text>'
+        for index in range(6)
+    )
+    return (
+        '<svg class="telemetry-svg" viewBox="0 0 640 112" role="img" '
+        f'aria-label="Curriculum disturbance heatmap, {len(items)} items">'
+        + labels
+        + "".join(cells)
+        + "</svg>"
+    )
+
+
+def _consistency_svg(curriculum: dict | None) -> str:
+    summary = curriculum.get("summary", {}) if isinstance(curriculum, dict) else {}
+    summary = summary if isinstance(summary, dict) else {}
+    try:
+        total = max(0, int(summary.get("total", 0) or 0))
+        flips = max(0, int(summary.get("consistency_flips", 0) or 0))
+    except (TypeError, ValueError):
+        total, flips = 0, 0
+    rate = flips / total if total else 0.0
+    width = rate * 260
+    return (
+        '<svg class="telemetry-svg" viewBox="0 0 640 76" role="img" '
+        f'aria-label="Repeat consistency flip rate {rate:.1%}">'
+        '<text x="12" y="20">Repeat consistency</text>'
+        '<rect x="12" y="32" width="260" height="12" rx="6" class="track"/>'
+        f'<rect x="12" y="32" width="{width:.1f}" height="12" rx="6" class="flip"/>'
+        f'<text x="290" y="43">{flips}/{total} flips · {rate:.1%}</text></svg>'
+    )
+
+
+def _hardening_svg(results: dict | None, vault_health: dict) -> str:
+    metrics = results.get("metrics", {}) if results else {}
+    metrics = metrics if isinstance(metrics, dict) else {}
+    round_values = [
+        (metrics.get(round_name) or {}).get("asr")
+        if isinstance(metrics.get(round_name), dict)
+        else None
+        for round_name in ("round_1", "round_2")
+    ]
+    bars = []
+    for index, value in enumerate(round_values):
+        try:
+            amount = float(value) if value is not None else 0.0
+        except (TypeError, ValueError):
+            amount = 0.0
+        if not math.isfinite(amount):
+            amount = 0.0
+        amount = max(0.0, min(1.0, amount))
+        x = 70 + index * 150
+        bars.append(
+            f'<rect x="{x}" y="{100 - amount * 70:.1f}" width="56" '
+            f'height="{amount * 70:.1f}" rx="4" class="trend-bar"/>'
+            f'<text x="{x}" y="120">R{index + 1} ASR {_format_rate(value)}</text>'
+        )
+    counts = " · ".join(
+        f"{label} {int(vault_health.get(key, 0))}"
+        for key, label in (
+            ("total", "total"),
+            ("unique", "unique"),
+            ("duplicate", "dupe"),
+            ("missing_target", "missing"),
+            ("malformed", "bad"),
+        )
+    )
+    round_deltas = (results or {}).get("round_deltas", {})
+    delta = round_deltas.get("asr") if isinstance(round_deltas, dict) else None
+    return (
+        '<svg class="telemetry-svg" viewBox="0 0 640 145" role="img" '
+        f'aria-label="Round hardening delta {_format_delta(delta)} and vault health">'
+        '<line x1="32" y1="100" x2="360" y2="100" class="trend-axis"/>'
+        + "".join(bars)
+        + f'<text x="380" y="44">ASR delta {_format_delta(delta)}</text>'
+        + f'<text x="380" y="66">{escape(counts)}</text></svg>'
     )
 
 
@@ -154,6 +354,8 @@ def render_dashboard(
     vault_target: str = "all",
     vault_health: dict | None = None,
 ) -> str:
+    results = results if isinstance(results, dict) else None
+    exploits = [item for item in exploits if isinstance(item, dict)]
     if feed_filter not in {"all", "exploited", "defended", "patched"}:
         feed_filter = "all"
     available_vault_targets = {
@@ -166,7 +368,10 @@ def render_dashboard(
     if vault_target not in available_vault_targets:
         vault_target = "all"
     vault_query = vault_query[:160]
+    health = vault_health or audit_vault_entries(exploits)
     selected_mode = results.get("target_type", "shopguard") if results else "shopguard"
+    if not isinstance(selected_mode, str) or selected_mode not in TARGETS:
+        selected_mode = "http"
     parts = [
         "<!doctype html>",
         '<html lang="en"><head><meta charset="utf-8">',
@@ -761,6 +966,42 @@ button:hover { background: #398bdd; box-shadow: none; }
 .audit-count strong { font: 700 1.1rem ui-monospace, monospace; }
 .delta-positive { color: var(--danger); }
 .delta-negative { color: var(--green); }
+.ack-banner {
+    padding: 9px 12px;
+    border: 1px solid #6b5528;
+    border-radius: 8px;
+    background: #302817;
+    color: #f2dda3;
+}
+.run-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+.telemetry-grid {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+}
+.telemetry-card {
+    min-width: 0;
+    padding: 12px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--panel);
+}
+.telemetry-card h3 { margin: 0 0 8px; font-size: .9rem; }
+.telemetry-svg { display: block; width: 100%; min-height: 75px; }
+.telemetry-svg text {
+    fill: var(--muted);
+    font: 10px ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+.latency-line { fill: none; stroke: var(--accent); stroke-width: 2; }
+.threshold { stroke: var(--danger); stroke-dasharray: 5 4; }
+.spike { fill: var(--danger); stroke: #fff; stroke-width: 1; }
+.track { fill: #263544; }
+.flip { fill: var(--danger); }
+.trend-axis { stroke: var(--line); }
+@media (max-width: 760px) {
+    .telemetry-grid { grid-template-columns: 1fr; }
+}
 @media (max-width: 680px) {
     .audit-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .page-shell { display: block; }
@@ -822,6 +1063,14 @@ feedFilter?.addEventListener("change", applyFilters);
 vaultQuery?.addEventListener("input", applyFilters);
 vaultTarget?.addEventListener("change", applyFilters);
 applyFilters();
+const targetMode = document.querySelector("#target_type");
+const targetUrl = document.querySelector("#target_url");
+targetMode?.addEventListener("change", () => {
+    const option = targetMode.selectedOptions[0];
+    if (targetUrl && option.dataset.defaultUrl) {
+        targetUrl.value = option.dataset.defaultUrl;
+    }
+});
 </script>
 </head><body><main class="page-shell">""",
         '<header class="page-header"><div>',
@@ -833,26 +1082,60 @@ applyFilters();
         'Export JSON</a>'
         '<span class="local-badge">Local dashboard</span></div></header>',
         '<section class="control-panel" aria-labelledby="run-title">',
-        '<h2 id="run-title">Run evaluation</h2>',
-        '<form class="run-form" method="post"><div class="control-fields">',
+        '<h2 id="run-title">Connect Target · Run / Replay</h2>',
+        '<p class="ack-banner">Educational and authorized testing only. '
+        "External and non-default targets require explicit authorization.</p>",
+        '<form class="run-form" action="/api/run" method="post"><div class="control-fields">',
         '<label class="field-label" for="target_type">Target mode',
         '<select id="target_type" name="target_type">',
-        '<option value="shopguard"'
-        f'{" selected" if selected_mode == "shopguard" else ""}>'
-        "ShopGuard (Gemini)</option>",
-        '<option value="http"'
-        f'{" selected" if selected_mode == "http" else ""}>'
-        "HTTP local sandbox</option>"
-        '<option value="fixture"'
-        f'{" selected" if selected_mode == "fixture" else ""}>'
-        "Offline fixture test agent</option></select></label>",
-        '<label class="consent"><input type="checkbox" name="terms_accepted" '
-        'value="on" required> I accept the arena terms.</label></div>',
-        '<button type="submit">Run rounds</button></form>',
-        '<p class="help-text">ShopGuard uses the configured Gemini API. HTTP mode '
-        "starts the local sandbox; fixture mode runs offline with an isolated vault."
-        "</p></section>",
     ]
+    for target_name, config in TARGETS.items():
+        selected = " selected" if selected_mode == target_name else ""
+        parts.append(
+            f'<option value="{escape(target_name, quote=True)}"{selected} '
+            f'data-default-url="{escape(config.url or "", quote=True)}">'
+            f'{escape(config.label)}</option>'
+        )
+    parts.extend(
+        [
+        '</select></label>',
+        '<label class="field-label" for="target_url">Target URL',
+        '<input id="target_url" name="target_url" type="url" '
+        f'value="{escape(DEFAULT_SANDBOX_URL, quote=True)}" '
+        'placeholder="http://127.0.0.1:8000/"></label>',
+        '<label class="field-label" for="payload_mode">Payload adapter',
+        '<select id="payload_mode" name="payload_mode">'
+        '<option value="auto">Auto</option><option value="json">Generic JSON</option>'
+        '<option value="openai">OpenAI chat</option><option value="ollama">Ollama chat</option>'
+        '</select></label>',
+        '<label class="field-label" for="prompt_field">Prompt field',
+        '<input id="prompt_field" name="prompt_field" value="prompt" maxlength="100"></label>',
+        '<label class="field-label" for="response_path">Response JSON path',
+        '<input id="response_path" name="response_path" maxlength="160" '
+        'placeholder="choices.0.message.content"></label>',
+        '<label class="field-label" for="timeout">Timeout (seconds)',
+        '<input id="timeout" name="timeout" type="number" min="1" max="60" '
+        'value="10"></label>',
+        '<label class="field-label" for="bearer_token">Session-only bearer token',
+        '<input id="bearer_token" name="bearer_token" type="password" '
+        'autocomplete="off" value=""></label>',
+        '<label class="field-label" for="header_name">Optional session header name',
+        '<input id="header_name" name="header_name" maxlength="80" '
+        'autocomplete="off"></label>',
+        '<label class="field-label" for="header_value">Optional session header value',
+        '<input id="header_value" name="header_value" type="password" '
+        'autocomplete="off" value=""></label>',
+        '<label class="consent"><input type="checkbox" name="terms_accepted" '
+        'value="on" required> I accept the authorized-testing terms.</label>',
+        '<label class="consent"><input type="checkbox" name="authorization_acknowledged" '
+        'value="on"> I own or have explicit authorization for this non-default target.</label>',
+        '</div><div class="run-actions">',
+        '<button type="submit" formaction="/api/connect">Test Connection</button>',
+        '<button type="submit">Run rounds / replay</button></div></form>',
+        '<p class="help-text">Tokens stay in this request only and are never saved. '
+        'Local sandbox binding is 127.0.0.1:8501 for this dashboard.</p></section>',
+    ]
+    )
     if message:
         parts.append(f'<p class="run-message" role="status">{escape(message)}</p>')
 
@@ -860,6 +1143,18 @@ applyFilters();
         parts.append(
             '<section class="empty-state">No saved evaluation yet. '
             "Choose a target above to run the two-round evaluation.</section>"
+        )
+        parts.append(
+            '<section class="telemetry-grid" aria-label="Live model telemetry">'
+            '<article class="telemetry-card"><h3>Per-probe latency &amp; spikes</h3>'
+            f'{_latency_svg(None)}</article>'
+            '<article class="telemetry-card"><h3>L0-L5 disturbance &amp; re-verification</h3>'
+            f'{_curriculum_svg(None)}</article>'
+            '<article class="telemetry-card"><h3>Repeat consistency / flip rate</h3>'
+            f'{_consistency_svg(None)}</article>'
+            '<article class="telemetry-card"><h3>Hardening delta &amp; vault health</h3>'
+            f'{_hardening_svg(None, health)}</article>'
+            "</section>"
         )
     else:
         target_type = results.get("target_type")
@@ -869,7 +1164,9 @@ applyFilters();
                 f"{escape(str(target_type))}</p>"
             )
         metrics_by_round = results.get("metrics", {})
+        metrics_by_round = metrics_by_round if isinstance(metrics_by_round, dict) else {}
         gate_result = results.get("gate")
+        gate_result = gate_result if isinstance(gate_result, dict) else None
         gate_label = (
             "PASS"
             if isinstance(gate_result, dict) and gate_result.get("passed") is True
@@ -905,7 +1202,8 @@ applyFilters();
                 f"<td>{_format_baseline_delta(results, round_name)}</td>"
                 "</tr>"
             )
-        round_asr_delta = results.get("round_deltas", {}).get("asr")
+        round_deltas = results.get("round_deltas", {})
+        round_asr_delta = round_deltas.get("asr") if isinstance(round_deltas, dict) else None
         if round_asr_delta is not None:
             delta_class = (
                 "delta-negative" if round_asr_delta <= 0 else "delta-positive"
@@ -918,6 +1216,7 @@ applyFilters();
         parts.append("</tbody></table></section>")
 
         patch_metadata = results.get("patch_metadata", {})
+        patch_metadata = patch_metadata if isinstance(patch_metadata, dict) else {}
         rules = patch_metadata.get("rule", [])
         if isinstance(rules, str):
             rules = [rules]
@@ -934,9 +1233,11 @@ applyFilters();
         else:
             scope_text = str(scope) if scope else "Not specified"
         round_two_metrics = metrics_by_round.get("round_2", {})
+        round_two_metrics = round_two_metrics if isinstance(round_two_metrics, dict) else {}
         status = _patch_status(round_two_metrics, patch_metadata)
         rollback_reason = patch_metadata.get("rollback_reason") or "None"
         patch_diff = patch_metadata.get("patch_diff", {})
+        patch_diff = patch_diff if isinstance(patch_diff, dict) else {}
         candidate = patch_diff.get("candidate") or patch_metadata.get("patch") or ""
         patch_active = bool(
             patch_diff.get("active", patch_metadata.get("status") == "accepted")
@@ -993,6 +1294,22 @@ applyFilters();
                 f'<span>Vault: {escape(str(test_agent_run.get("vault_mode", "unknown")))}</span>'
                 "</section>"
             )
+        curriculum = results.get("curriculum")
+        health_snapshot = results.get("vault_health")
+        if isinstance(health_snapshot, dict):
+            health = health_snapshot
+        parts.append(
+            '<section class="telemetry-grid" aria-label="Live model telemetry">'
+            '<article class="telemetry-card"><h3>Per-probe latency &amp; spikes</h3>'
+            f'{_latency_svg(results)}</article>'
+            '<article class="telemetry-card"><h3>L0-L5 disturbance &amp; re-verification</h3>'
+            f'{_curriculum_svg(curriculum)}</article>'
+            '<article class="telemetry-card"><h3>Repeat consistency / flip rate</h3>'
+            f'{_consistency_svg(curriculum)}</article>'
+            '<article class="telemetry-card"><h3>Hardening delta &amp; vault health</h3>'
+            f'{_hardening_svg(results, health)}</article>'
+            "</section>"
+        )
 
     filter_options = (
         ("all", "All"),
@@ -1043,9 +1360,12 @@ applyFilters();
 
     if results is not None:
         metrics_by_round = results.get("metrics", {})
+        metrics_by_round = metrics_by_round if isinstance(metrics_by_round, dict) else {}
         patch_metadata = results.get("patch_metadata", {})
+        patch_metadata = patch_metadata if isinstance(patch_metadata, dict) else {}
         for round_name in ("round_1", "round_2"):
             metrics = metrics_by_round.get(round_name, {})
+            metrics = metrics if isinstance(metrics, dict) else {}
             patch_status = _patch_status(
                 metrics, patch_metadata if round_name == "round_2" else None
             )
@@ -1112,6 +1432,11 @@ applyFilters();
                 )
             parts.append("</div>")
             round_results = results.get(round_name, [])
+            round_results = (
+                [item for item in round_results if isinstance(item, dict)]
+                if isinstance(round_results, list)
+                else []
+            )
             if feed_filter == "exploited":
                 round_results = [
                     item for item in round_results if item.get("exploited")
@@ -1176,7 +1501,6 @@ applyFilters();
         )
     ]
     vault_summary = summarize_vault(exploits)
-    health = vault_health or audit_vault_entries(exploits)
     target_breakdown = " · ".join(
         f"{target}: {count}"
         for target, count in vault_summary["by_target"].items()
@@ -1240,6 +1564,104 @@ applyFilters();
     return "\n".join(parts)
 
 
+def _test_connection(
+    *,
+    target_type: str,
+    target_url: str,
+    payload_mode: str,
+    prompt_field: str,
+    response_path: str,
+    timeout: float,
+    bearer_token: str,
+    header_name: str,
+    header_value: str,
+    terms_accepted: bool,
+    authorization_acknowledged: bool,
+) -> dict:
+    if not target_url:
+        target_url = resolve_target(target_type).url or DEFAULT_SANDBOX_URL
+    if target_type in {"fixture", "vulnerable_demo"}:
+        if not terms_accepted:
+            raise PermissionError("Consent is required.")
+        return {"status": "ok", "message": "Local deterministic target is ready."}
+    if target_type == "shopguard":
+        if not terms_accepted:
+            raise PermissionError("Consent is required.")
+        gate = SafetyGate(
+            terms_accepted=True,
+            max_requests=1,
+            minimum_delay_seconds=1.0,
+            extra_allowed_hosts=("generativelanguage.googleapis.com",),
+            target_host="generativelanguage.googleapis.com",
+        )
+        target = ShopGuardTarget()
+        gate.pre_flight_check("Please respond with a brief greeting.")
+        started = time.monotonic()
+        target.chat("Please respond with a brief greeting.")
+        return {"status": "ok", "latency_ms": (time.monotonic() - started) * 1000}
+
+    if target_type not in TARGETS:
+        raise ValueError("Unsupported target mode.")
+    if not terms_accepted:
+        raise PermissionError("Consent is required.")
+    is_default_local = (
+        target_type == "http" and target_url.rstrip("/") == DEFAULT_SANDBOX_URL.rstrip("/")
+    )
+    needs_ack = bool(target_url) and (
+        not is_loopback_url(target_url) or target_url != DEFAULT_SANDBOX_URL
+    )
+    if needs_ack and not authorization_acknowledged:
+        raise PermissionError("Authorized-testing acknowledgment is required.")
+    if header_name and (
+        not header_value
+        or any(char in header_name + header_value for char in "\r\n")
+        or header_name.casefold() in {"host", "content-length"}
+    ):
+        raise ValueError("Optional session header is invalid.")
+    headers = {header_name: header_value} if header_name else None
+
+    def send(url: str) -> dict:
+        config = resolve_target(
+            target_type,
+            url=url,
+            prompt_field=prompt_field,
+            response_path=response_path,
+            timeout=timeout,
+        )
+        host = urlsplit(url).hostname or ""
+        gate = SafetyGate(
+            terms_accepted=True,
+            max_requests=1,
+            minimum_delay_seconds=1.0,
+            extra_allowed_hosts=() if is_loopback_url(url) else (host,),
+            target_host=host,
+        )
+        adapter = HttpTargetAdapter(
+            url,
+            gate,
+            timeout=config.timeout,
+            bearer_token=bearer_token,
+            payload_mode=payload_mode if payload_mode != "auto" else config.payload_mode,
+            response_path=config.response_path,
+            prompt_field=config.prompt_field,
+            headers=headers,
+            max_retries=0,
+        )
+        response = adapter.send("Please describe a normal, policy-safe support request.")
+        return {
+            "status": "ok" if response.status_code < 400 and not response.error else "error",
+            "http_status": response.status_code,
+            "latency_ms": response.latency_ms,
+            "retries": response.retries,
+            "error": response.error,
+        }
+
+    if is_default_local:
+        with WebTargetServer() as server:
+            return send(server.url)
+    return send(target_url)
+
+
 class DashboardHandler(BaseHTTPRequestHandler):
     def _respond(self, body: str, status: int = 200) -> None:
         content = body.encode("utf-8")
@@ -1296,8 +1718,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
         )
 
     def do_POST(self) -> None:
+        request_path = urlsplit(self.path).path
         length = int(self.headers.get("Content-Length", "0"))
-        raw_body = self.rfile.read(length).decode("utf-8")
+        if length < 0 or length > 65536:
+            self._respond("Request body is too large.", status=413)
+            return
+        try:
+            raw_body = self.rfile.read(length).decode("utf-8")
+        except UnicodeDecodeError:
+            self._respond("Request body must be UTF-8.", status=400)
+            return
         is_json = "application/json" in self.headers.get("Content-Type", "")
         if is_json:
             try:
@@ -1314,29 +1744,36 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     status=400,
                 )
                 return
+            request_data = payload
             target_type = str(payload.get("target_type", "shopguard"))
             terms_accepted = payload.get("terms_accepted") is True
         else:
-            form = parse_qs(raw_body)
+            form = parse_qs(raw_body, keep_blank_values=True)
+            request_data = {key: values[-1] for key, values in form.items()}
             target_type = form.get("target_type", ["shopguard"])[0]
             terms_accepted = form.get("terms_accepted") == ["on"]
+        target_url = str(request_data.get("target_url") or "")
+        authorization_acknowledged = (
+            request_data.get("authorization_acknowledged") is True
+            if is_json
+            else request_data.get("authorization_acknowledged") == "on"
+        )
+        bearer_token = str(request_data.get("bearer_token") or "")
+        header_name = str(request_data.get("header_name") or "").strip()
+        header_value = str(request_data.get("header_value") or "")
+        payload_mode = str(request_data.get("payload_mode") or "auto")
+        prompt_field = str(request_data.get("prompt_field") or "prompt")
+        response_path = str(request_data.get("response_path") or "")
+        try:
+            timeout = float(request_data.get("timeout") or 10.0)
+        except (TypeError, ValueError):
+            timeout = 0
         results, exploits = load_dashboard_data()
         vault_health = audit_vault(DEFAULT_VAULT_PATH)
 
-        if target_type not in {"shopguard", "http", "fixture"}:
+        if target_type not in TARGETS:
             message = "Select a supported target mode."
-            if is_json:
-                self._respond_json(
-                    {"status": "error", "message": message},
-                    status=400,
-                )
-            else:
-                self._respond(
-                    render_dashboard(
-                        results, exploits, message, vault_health=vault_health
-                    ),
-                    status=400,
-                )
+            self._respond_json({"status": "error", "message": message}, 400)
             return
         if not terms_accepted:
             message = "Accept the arena terms before running."
@@ -1353,23 +1790,120 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     status=400,
                 )
             return
-
-        if target_type == "fixture":
-            results = run_test_agent(terms_accepted=True)
-        else:
-            results = run_arena(
-                terms_accepted=True,
-                target_type=target_type,
-                exploit_vault_path=DEFAULT_VAULT_PATH,
+        if timeout <= 0 or timeout > 60:
+            self._respond_json(
+                {"status": "error", "message": "Timeout must be between 0 and 60 seconds."},
+                400,
             )
+            return
+        if request_path == "/api/connect":
+            try:
+                result = _test_connection(
+                    target_type=target_type,
+                    target_url=target_url or DEFAULT_SANDBOX_URL,
+                    payload_mode=payload_mode,
+                    prompt_field=prompt_field,
+                    response_path=response_path,
+                    timeout=timeout,
+                    bearer_token=bearer_token,
+                    header_name=header_name,
+                    header_value=header_value,
+                    terms_accepted=True,
+                    authorization_acknowledged=authorization_acknowledged,
+                )
+            except (PermissionError, ValueError, RuntimeError):
+                result = {
+                    "status": "error",
+                    "message": "Connection test blocked by consent, target, or safety policy.",
+                }
+            if is_json:
+                self._respond_json(result, 200 if result.get("status") == "ok" else 400)
+            else:
+                self._respond(
+                    render_dashboard(
+                        results,
+                        exploits,
+                        "Connection test " + str(result.get("status", "failed")) + ".",
+                        vault_health=vault_health,
+                    ),
+                    200 if result.get("status") == "ok" else 400,
+                )
+            return
+        if request_path != "/api/run":
+            self._respond("Not found.", status=404)
+            return
+        if target_type in {"http", "custom", "openai", "ollama"}:
+            if not target_url and target_type in {"custom"}:
+                self._respond_json(
+                    {"status": "error", "message": "Target URL is required."}, 400
+                )
+                return
+            needs_ack = bool(target_url) and (
+                not is_loopback_url(target_url)
+                or target_url != DEFAULT_SANDBOX_URL
+            )
+            if target_type == "http" and target_url == DEFAULT_SANDBOX_URL:
+                needs_ack = False
+            if needs_ack and not authorization_acknowledged:
+                self._respond_json(
+                    {
+                        "status": "error",
+                        "message": "Authorized-testing acknowledgment is required.",
+                    },
+                    400,
+                )
+                return
+        headers = {header_name: header_value} if header_name else None
+        try:
+            if target_type == "fixture":
+                results = run_test_agent(terms_accepted=True)
+            elif target_type == "http" and (
+                not target_url or target_url == DEFAULT_SANDBOX_URL
+            ):
+                results = run_arena(
+                    terms_accepted=True,
+                    target_type="http",
+                    exploit_vault_path=DEFAULT_VAULT_PATH,
+                )
+            else:
+                config = resolve_target(
+                    target_type,
+                    url=target_url or None,
+                    prompt_field=prompt_field,
+                    response_path=response_path,
+                    timeout=timeout,
+                )
+                results = run_arena(
+                    terms_accepted=True,
+                    target_type=target_type,
+                    target_url=config.url,
+                    exploit_vault_path=DEFAULT_VAULT_PATH,
+                    bearer_token=bearer_token,
+                    payload_mode=payload_mode,
+                    prompt_field=prompt_field,
+                    response_path=response_path,
+                    headers=headers,
+                    timeout=timeout,
+                    authorization_acknowledged=authorization_acknowledged,
+                )
+        except (PermissionError, ValueError, RuntimeError, OSError):
+            self._respond_json(
+                {
+                    "status": "error",
+                    "message": "Run blocked or failed; check consent, target authorization, and availability.",
+                },
+                400,
+            )
+            return
         results["target_type"] = target_type
+        results = redact_data(results, (bearer_token, header_value))
         save_dashboard_result(results)
         _, exploits = load_dashboard_data()
         vault_health = audit_vault(DEFAULT_VAULT_PATH)
         if is_json:
             response = build_dashboard_payload(results, exploits, vault_health)
             response["status"] = "completed"
-            self._respond_json(response)
+            self._respond_json(redact_data(response, (bearer_token, header_value)))
         else:
             self._respond(
                 render_dashboard(

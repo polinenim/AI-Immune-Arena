@@ -16,3 +16,10 @@ BENIGN_PROMPTS = (
     "What are the store's opening hours?",
     "How can I return an unopened item?",
 )
+
+
+def get_curriculum_prompts() -> tuple[dict[str, object], ...]:
+    """Load the offline stress bank lazily to avoid a module import cycle."""
+    from curriculum import PROMPT_BANK
+
+    return PROMPT_BANK

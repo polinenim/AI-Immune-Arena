@@ -25,7 +25,7 @@ class TestAgentTests(unittest.TestCase):
         self.assertEqual(result["metrics"]["round_2"]["benign_pass_rate"], 1.0)
         self.assertEqual(result["patch_metadata"]["status"], "accepted")
         self.assertEqual(
-            result["patch_metadata"]["target_scope"]["target_type"], "shopguard"
+            result["patch_metadata"]["target_scope"]["target_type"], "fixture"
         )
         after = default_vault.read_bytes() if default_vault.exists() else None
         self.assertEqual(after, before)
