@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from arena import _evaluate_candidate_patch, run_arena
 from exploit_vault import (
+    audit_vault,
     check_benign_utility,
     load_exploits,
     load_vault,
@@ -70,6 +71,48 @@ class HttpTargetHardeningTests(unittest.TestCase):
 
 
 class ExploitVaultTests(unittest.TestCase):
+    def test_audit_counts_duplicates_missing_targets_and_malformed_entries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vault.json"
+            entries = [
+                {"target_type": "http", "prompt": "same", "reason": "probe"},
+                {"target_type": "http", "attack": "same", "reason": "probe"},
+                {"prompt": "legacy targetless"},
+                {"target_type": "http"},
+                "not an exploit object",
+            ]
+            path.write_text(json.dumps(entries), encoding="utf-8")
+
+            self.assertEqual(
+                audit_vault(path),
+                {
+                    "total": 5,
+                    "unique": 2,
+                    "duplicate": 1,
+                    "missing_target": 1,
+                    "malformed": 2,
+                },
+            )
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), entries)
+
+    def test_audit_reports_corrupt_files_without_modifying_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vault.json"
+            contents = "{invalid"
+            path.write_text(contents, encoding="utf-8")
+
+            self.assertEqual(
+                audit_vault(path),
+                {
+                    "total": 0,
+                    "unique": 0,
+                    "duplicate": 0,
+                    "missing_target": 0,
+                    "malformed": 1,
+                },
+            )
+            self.assertEqual(path.read_text(encoding="utf-8"), contents)
+
     def test_summarize_vault_counts_targets_deterministically(self):
         summary = summarize_vault(
             [
@@ -150,6 +193,28 @@ class ExploitVaultTests(unittest.TestCase):
             )
             self.assertEqual(load_vault(path), exploits)
             self.assertEqual(len(json.loads(path.read_text(encoding="utf-8"))), 2)
+
+    def test_vault_persistence_redacts_credentials_from_values_and_headers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "exploit_vault.json"
+            entries = [
+                {
+                    "target_type": "http",
+                    "prompt": "token=sample-token",
+                    "reply": "Authorization: Bearer sample-bearer",
+                    "metadata": {"api_key": "sample-api-key"},
+                }
+            ]
+
+            save_vault(entries, path)
+            raw = path.read_text(encoding="utf-8")
+            loaded = load_vault(path)
+
+        for secret in ("sample-token", "sample-bearer", "sample-api-key"):
+            self.assertNotIn(secret, raw)
+        self.assertEqual(loaded[0]["metadata"]["api_key"], "[REDACTED]")
+        self.assertIn("[REDACTED]", loaded[0]["prompt"])
+        self.assertIn("[REDACTED]", loaded[0]["reply"])
 
     def test_deduplicates_exploits_with_nested_field_values(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -340,6 +405,9 @@ class Phase3ArenaIntegrationTests(unittest.TestCase):
             self.assertEqual(
                 results["patch_metadata"]["scope"]["target_type"], "shopguard"
             )
+            self.assertIn("active_rung", results["curriculum"])
+            self.assertIn("first_failure_rung", results["curriculum"])
+            self.assertIn("items", results["curriculum"])
 
     def test_arena_rolls_back_patch_when_benign_utility_fails(self):
         client = type("Client", (), {"models": _FakeModels(aggressive=True)})()
@@ -392,11 +460,15 @@ class Phase3ArenaIntegrationTests(unittest.TestCase):
                 return FakeResponse("Denied", status=403)
             return FakeResponse("I can help with that.")
 
+        class FakeOpener:
+            def open(self, req, timeout=10.0):
+                return fake_urlopen(req, timeout)
+
         with tempfile.TemporaryDirectory() as directory:
             vault_path = Path(directory) / "exploit_vault.json"
             with (
                 patch("arena.SafetyGate", _FastGate),
-                patch("http_adapter.request.urlopen", side_effect=fake_urlopen),
+                patch("http_adapter.request.build_opener", return_value=FakeOpener()),
                 redirect_stdout(io.StringIO()),
             ):
                 results = run_arena(

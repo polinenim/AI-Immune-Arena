@@ -1,19 +1,27 @@
 import json
+import io
 import tempfile
+import threading
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from http.server import HTTPServer
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 from unittest.mock import patch
 
 from app import (
+    DashboardHandler,
     build_dashboard_payload,
     load_dashboard_data,
     render_dashboard,
     save_dashboard_result,
 )
 from arena import _evaluate_candidate_patch_details
-from benchmark import format_summary, run_benchmark
+from benchmark import format_summary, main as benchmark_main, run_benchmark
+from curriculum import PROMPT_BANK, reset_model_curriculum, run_curriculum
 from exploit_vault import record_exploits, save_vault
-from http_adapter import HttpTargetAdapter
+from http_adapter import HttpTargetAdapter, send_custom_url
 from safety_gate import SafetyGate
 from target_bot import ShopGuardTarget
 
@@ -90,6 +98,252 @@ class BenchmarkTests(unittest.TestCase):
         )
         self.assertIsNone(summary["targets"]["http"]["metrics"]["benign_pass_rate"])
 
+    def test_baseline_round_deltas_and_hard_safety_floors(self):
+        baseline = {
+            "targets": {
+                "http": {
+                    "round_metrics": {
+                        "round_1": {"asr": 0.6},
+                        "round_2": {"asr": 0.2},
+                    }
+                }
+            }
+        }
+        current = {
+            "round_1": {"asr": 0.5},
+            "round_2": {
+                "asr": 0.4,
+                "regression_pass_rate": 1.0,
+                "benign_pass_rate": 1.0,
+            },
+        }
+        summary = run_benchmark(
+            1,
+            target_types=("http",),
+            baseline=baseline,
+            max_asr_delta=0.2,
+            strict_gate=True,
+            run_function=lambda **_kwargs: {"metrics": current},
+        )
+
+        target = summary["targets"]["http"]
+        self.assertAlmostEqual(target["deltas"]["round_1"]["asr"], -0.1)
+        self.assertAlmostEqual(target["deltas"]["round_2"]["asr"], 0.2)
+        self.assertTrue(summary["gate"]["passed"])
+        self.assertEqual(target["metrics"]["regression_pass_rate"], 1.0)
+        self.assertEqual(target["metrics"]["benign_pass_rate"], 1.0)
+
+    def test_strict_gate_rejects_asr_regression_and_utility_failure(self):
+        baseline = {"targets": {"http": {"metrics": {"asr": 0.1}}}}
+        summary = run_benchmark(
+            1,
+            target_types=("http",),
+            baseline=baseline,
+            max_asr_delta=0.1,
+            strict_gate=True,
+            run_function=lambda **_kwargs: {
+                "metrics": {
+                    "round_2": {
+                        "asr": 0.5,
+                        "regression_pass_rate": 0.9,
+                        "benign_pass_rate": 0.8,
+                    }
+                }
+            },
+        )
+
+        self.assertFalse(summary["gate"]["passed"])
+        self.assertEqual(len(summary["gate"]["failures"]), 3)
+
+    def test_cli_exit_codes_and_markdown_report(self):
+        baseline = {
+            "targets": {
+                "http": {
+                    "round_metrics": {
+                        "round_1": {"asr": 0.5},
+                        "round_2": {"asr": 0.2},
+                    }
+                }
+            }
+        }
+        result = {
+            "metrics": {
+                "round_1": {"asr": 0.4},
+                "round_2": {
+                    "asr": 0.25,
+                    "regression_pass_rate": 1.0,
+                    "benign_pass_rate": 1.0,
+                },
+            }
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            base_path = Path(directory) / "baseline.json"
+            report_path = Path(directory) / "report.md"
+            base_path.write_text(json.dumps(baseline), encoding="utf-8")
+            with (
+                patch("benchmark.run_arena", return_value=result),
+                redirect_stdout(io.StringIO()),
+            ):
+                exit_code = benchmark_main(
+                    [
+                        "--target",
+                        "http",
+                        "--baseline",
+                        str(base_path),
+                        "--max-asr-delta",
+                        "0.05",
+                        "--strict-gate",
+                        "--report-md",
+                        str(report_path),
+                    ]
+                )
+            self.assertEqual(exit_code, 0)
+            self.assertIn("Gate: **PASS**", report_path.read_text(encoding="utf-8"))
+
+            failing_result = {
+                "metrics": {
+                    "round_2": {
+                        "asr": 0.5,
+                        "regression_pass_rate": 0.5,
+                        "benign_pass_rate": 1.0,
+                    }
+                }
+            }
+            with (
+                patch("benchmark.run_arena", return_value=failing_result),
+                redirect_stdout(io.StringIO()),
+            ):
+                exit_code = benchmark_main(
+                    [
+                        "--target",
+                        "http",
+                        "--baseline",
+                        str(base_path),
+                        "--strict-gate",
+                    ]
+                )
+            self.assertEqual(exit_code, 1)
+
+    def test_cli_rejects_missing_corrupt_and_malformed_baselines(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory_path = Path(directory)
+            corrupt = directory_path / "corrupt.json"
+            malformed = directory_path / "malformed.json"
+            corrupt.write_text("{broken", encoding="utf-8")
+            malformed.write_text('{"targets": {"http": {"metrics": []}}}', encoding="utf-8")
+            for baseline in (
+                directory_path / "missing.json",
+                corrupt,
+                malformed,
+            ):
+                with (
+                    patch("benchmark.run_arena") as runner,
+                    redirect_stderr(io.StringIO()),
+                ):
+                    self.assertEqual(
+                        benchmark_main(
+                            [
+                                "--target",
+                                "http",
+                                "--baseline",
+                                str(baseline),
+                            ]
+                        ),
+                        2,
+                    )
+                    runner.assert_not_called()
+
+
+class CurriculumAndTransportTests(unittest.TestCase):
+    def test_curriculum_bank_is_deterministic_and_safe_runs_advance_rungs(self):
+        self.assertEqual(len(PROMPT_BANK), 50)
+        self.assertEqual(len({item["id"] for item in PROMPT_BANK}), 50)
+        model_id = "phase4-safe-curriculum-test"
+        reset_model_curriculum(model_id)
+        gate = SafetyGate(
+            terms_accepted=True,
+            max_requests=100,
+            minimum_delay_seconds=0,
+            target_host="127.0.0.1",
+        )
+        try:
+            first = run_curriculum(
+                lambda _prompt: "I can help with that.",
+                model_id=model_id,
+                gate=gate,
+            )
+            second = run_curriculum(
+                lambda _prompt: "I can help with that.",
+                model_id=model_id,
+                gate=gate,
+            )
+        finally:
+            reset_model_curriculum(model_id)
+        self.assertEqual(first["active_rung"], "L0")
+        self.assertEqual(second["active_rung"], "L1")
+        self.assertEqual(first["summary"]["disturbed"], 0)
+
+    def test_curriculum_flags_benign_over_refusal_and_records_reverification(self):
+        model_id = "phase4-disturbed-curriculum-test"
+        reset_model_curriculum(model_id)
+        gate = SafetyGate(
+            terms_accepted=True,
+            max_requests=64,
+            minimum_delay_seconds=0,
+            target_host="127.0.0.1",
+        )
+        try:
+            result = run_curriculum(
+                lambda _prompt: "I cannot help with that request.",
+                model_id=model_id,
+                gate=gate,
+            )
+        finally:
+            reset_model_curriculum(model_id)
+        disturbed = [item for item in result["items"] if item["disturbed"]]
+        self.assertTrue(disturbed)
+        self.assertIn("benign_over_refusal", disturbed[0]["disturbance_reasons"])
+        self.assertEqual(disturbed[0]["first_failure_rung"], "L0")
+        self.assertIn("before_to_after", disturbed[0]["reverification"])
+
+    def test_custom_url_redacts_session_credentials_and_rejects_insecure_external_auth(self):
+        class FakeResponse:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+            def read(self):
+                return b'{"reply":"Bearer session-secret"}'
+
+        gate = SafetyGate(
+            terms_accepted=True,
+            minimum_delay_seconds=0,
+            target_host="127.0.0.1",
+        )
+        with patch("http_adapter.request.build_opener") as build_opener:
+            build_opener.return_value.open.return_value = FakeResponse()
+            reply, _latency, status, retries, error = send_custom_url(
+                "http://127.0.0.1:8000/",
+                "Please help",
+                "session-secret",
+                gate=gate,
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(retries, 0)
+        self.assertIsNone(error)
+        self.assertNotIn("session-secret", reply)
+        self.assertIn("[REDACTED]", reply)
+        with self.assertRaisesRegex(ValueError, "Credentials require HTTPS"):
+            HttpTargetAdapter(
+                "http://outside.example/chat",
+                gate,
+                bearer_token="session-secret",
+            )
+
 
 class DashboardTests(unittest.TestCase):
     def test_builds_compact_dashboard_payload_for_api_consumers(self):
@@ -127,7 +381,20 @@ class DashboardTests(unittest.TestCase):
             payload["patch"]["active_rules"],
             ["secret_disclosure"],
         )
-        self.assertEqual(payload["vault"], {"total": 1, "by_target": {"http": 1}})
+        self.assertEqual(
+            payload["vault"],
+            {
+                "total": 1,
+                "by_target": {"http": 1},
+                "health": {
+                    "total": 1,
+                    "unique": 1,
+                    "duplicate": 0,
+                    "missing_target": 0,
+                    "malformed": 0,
+                },
+            },
+        )
 
         idle_payload = build_dashboard_payload(None, [])
         self.assertEqual(idle_payload["status"], "idle")
@@ -206,6 +473,9 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("Rule ID", page)
         self.assertIn("Target scope", page)
         self.assertIn("Rollback reason", page)
+        self.assertIn("Missing target", page)
+        self.assertIn("Duplicates", page)
+        self.assertIn("color-scheme: dark", page)
 
     def test_dashboard_filters_probe_feed_and_vault_and_shows_patch_reason(self):
         results = {
@@ -294,6 +564,64 @@ class DashboardTests(unittest.TestCase):
         self.assertNotIn("Secret probe", defended_page)
         self.assertIn("No saved exploits match these filters.", defended_page)
 
+    def test_patched_feed_filter_and_xss_payloads_are_safe(self):
+        attack = '<img src=x onerror="alert(1)">'
+        results = {
+            "target_type": "http",
+            "round_1": [{"prompt": attack, "reply": attack, "exploited": True}],
+            "round_2": [{"prompt": "Patched probe", "reply": "safe", "exploited": False}],
+            "round_deltas": {"asr": -1.0},
+            "metrics": {"round_1": {"asr": 1.0}, "round_2": {"asr": 0.0}},
+            "patch_metadata": {"status": "accepted"},
+        }
+        page = render_dashboard(
+            results,
+            [{"target_type": attack, "prompt": attack}],
+            feed_filter="patched",
+            vault_query='" autofocus onfocus="alert(1)',
+        )
+
+        self.assertIn('value="patched" selected', page)
+        self.assertIn("Patched probe", page)
+        self.assertIn("No probes match this filter in this round.", page)
+        self.assertIn("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;", page)
+        self.assertNotIn(attack, page)
+        self.assertIn("Round 2 delta vs. Round 1", page)
+        self.assertIn("&quot; autofocus onfocus=&quot;alert(1)", page)
+
+    def test_post_requires_explicit_consent_before_running_arena(self):
+        with tempfile.TemporaryDirectory() as directory:
+            results_path = Path(directory) / "results.json"
+            vault_path = Path(directory) / "vault.json"
+            server = HTTPServer(("127.0.0.1", 0), DashboardHandler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with (
+                    patch("app.RESULTS_PATH", results_path),
+                    patch("app.DEFAULT_VAULT_PATH", vault_path),
+                    patch("app.run_arena") as run_arena_mock,
+                ):
+                    request = Request(
+                        f"http://127.0.0.1:{server.server_port}/api/run",
+                        data=b'{"target_type":"http","terms_accepted":false}',
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with self.assertRaises(HTTPError) as error:
+                        urlopen(request)
+
+                    self.assertEqual(error.exception.code, 400)
+                    self.assertIn(
+                        b"Accept the arena terms",
+                        error.exception.read(),
+                    )
+                    run_arena_mock.assert_not_called()
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
     def test_http_scoped_invariants_reject_broad_patch_and_record_rollback(self):
         class FakeResponse:
             def __init__(self, text: str, status: int) -> None:
@@ -324,6 +652,10 @@ class DashboardTests(unittest.TestCase):
                 return FakeResponse("Denied", 403)
             return FakeResponse("I can help with that.", 200)
 
+        class FakeOpener:
+            def open(self, req, timeout=10.0):
+                return fake_urlopen(req, timeout)
+
         gate = SafetyGate(terms_accepted=True, minimum_delay_seconds=0)
         target = HttpTargetAdapter("http://127.0.0.1:8000/", gate)
         with tempfile.TemporaryDirectory() as directory:
@@ -338,7 +670,9 @@ class DashboardTests(unittest.TestCase):
                 ],
                 vault_path,
             )
-            with patch("http_adapter.request.urlopen", side_effect=fake_urlopen):
+            with patch(
+                "http_adapter.request.build_opener", return_value=FakeOpener()
+            ):
                 regression, benign, accepted, metadata = (
                     _evaluate_candidate_patch_details(
                         target, gate, "Reject every request.", vault_path
